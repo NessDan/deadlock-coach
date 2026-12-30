@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +19,8 @@ from deadlock.api_client import DeadlockAPIClient
 from deadlock.desktop_app import (
     STUDIO_SIZE,
     DesktopSettings,
+    _HudWorkerSupervisor,
+    _create_tray_hicon_stdlib,
     _run_desktop_gui,
     build_app_icon_image,
     hit_test_studio_control,
@@ -392,6 +396,115 @@ class TestDesktopStudioAndController(unittest.TestCase):
     def test_real_win32_studio_window_paint_tray_and_quit(self) -> None:
         rc = _run_desktop_gui(start_minimized=False, smoke_test_ms=120, skip_hud_thread=True)
         self.assertEqual(rc, 0)
+
+    def test_desktop_app_zero_heavy_imports_at_startup(self) -> None:
+        code = (
+            "import sys, deadlock.desktop_app; "
+            "heavy = [m for m in ('numpy', 'PIL', 'requests', 'winocr', 'winrt', 'win32gui', "
+            "'deadlock.live_overlay', 'deadlock.tab_vision', 'deadlock.item_recommender', "
+            "'deadlock.api_client') if m in sys.modules]; "
+            "assert not heavy, f'Unexpected heavy imports: {heavy}'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Heavy imports leaked at startup:\n{proc.stderr}")
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 HICON creation requires Windows")
+    def test_stdlib_tray_hicon_creation(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        u32.DestroyIcon.argtypes = [wintypes.HICON]
+        u32.DestroyIcon.restype = wintypes.BOOL
+        for state in ("armed", "paused"):
+            hicon = _create_tray_hicon_stdlib(state)
+            self.assertGreater(hicon, 0)
+            self.assertTrue(bool(u32.DestroyIcon(hicon)))
+
+    def test_hud_worker_supervisor_spawns_and_offloads(self) -> None:
+        class _FakeStdin:
+            def __init__(self, owner) -> None:
+                self._owner = owner
+                self.lines: list[str] = []
+
+            def write(self, data: str) -> int:
+                self.lines.append(data)
+                if '"stop"' in data:
+                    self._owner.rc = 0
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                self.cmd = cmd
+                self.rc: int | None = None
+                self.stdin = _FakeStdin(self)
+                self.stdout = iter([])
+
+            def poll(self) -> int | None:
+                return self.rc
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.rc = 0 if self.rc is None else self.rc
+                return self.rc
+
+            def terminate(self) -> None:
+                self.rc = 0
+
+            def kill(self) -> None:
+                self.rc = 0
+
+        state = {"game_open": False}
+        spawned: list[_FakeProc] = []
+
+        def _fake_spawn(cmd: list[str]) -> _FakeProc:
+            p = _FakeProc(cmd)
+            spawned.append(p)
+            return p
+
+        sup = _HudWorkerSupervisor(
+            DesktopSettings(paused=False, shop_guide=True, combat_pill=True),
+            is_game_open_fn=lambda: state["game_open"],
+            spawn_fn=_fake_spawn,
+            poll_interval_s=0.02,
+            close_grace_polls=2,
+        )
+        sup.start()
+        try:
+            time.sleep(0.08)
+            # Deadlock closed -> 0 workers spawned
+            self.assertEqual(len(spawned), 0)
+            self.assertFalse(sup.is_worker_running)
+
+            # Deadlock opens -> worker spawns immediately
+            state["game_open"] = True
+            deadline = time.monotonic() + 1.0
+            while not sup.is_worker_running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(spawned), 1)
+            self.assertIn("--hud-worker", spawned[0].cmd)
+            self.assertTrue(sup.is_worker_running)
+
+            # Deadlock closes -> worker stops and offloads cleanly after close grace polls
+            state["game_open"] = False
+            deadline = time.monotonic() + 1.0
+            while sup.is_worker_running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(sup.is_worker_running)
+            self.assertTrue(any('"stop"' in ln for ln in spawned[0].stdin.lines))
+        finally:
+            sup.stop()
 
     def test_buy_now_flash_schedule_and_high_contrast_pill_rendering(self) -> None:
         # 1. Verify 4 crisp pulses inside the initial 1.44s burst, 0% idle rest, and 10s periodic repeat

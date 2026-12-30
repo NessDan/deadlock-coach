@@ -26,6 +26,8 @@ from deadlock.contracts import (
     MetaForensicsSummary,
 )
 from deadlock.desktop_app import (
+    APP_NAME,
+    APP_VERSION,
     DesktopSettings,
     build_app_icon_image,
     render_studio_window_image,
@@ -351,7 +353,7 @@ def generate_all(out_dir: Path) -> list[Path]:
         sd.rounded_rectangle((wx0 - 1, wy0 - 1, wx0 + win_w, wy0 + win_h), radius=10, fill=(26, 26, 25, 255), outline=(66, 66, 62, 255), width=1)
         mini_ic = build_app_icon_image(16, state="armed")
         stage.alpha_composite(mini_ic, (wx0 + 10, wy0 + 8))
-        sd.text((wx0 + 32, wy0 + 9), "Deadlock Coach 1.0.0", font=load_font("regular", 11), fill=(215, 215, 210, 255))
+        sd.text((wx0 + 32, wy0 + 9), f"{APP_NAME} {APP_VERSION}", font=load_font("regular", 11), fill=(215, 215, 210, 255))
         # Subtle min / close glyphs
         sd.line((wx0 + win_w - 54, wy0 + 16, wx0 + win_w - 44, wy0 + 16), fill=(170, 170, 165, 255), width=1)
         sd.line((wx0 + win_w - 24, wy0 + 11, wx0 + win_w - 14, wy0 + 21), fill=(170, 170, 165, 255), width=1)
@@ -362,7 +364,7 @@ def generate_all(out_dir: Path) -> list[Path]:
         rx0 = wx0 + win_w + 28
         rx1 = 892
         sd.text((rx0, 28), "System Tray & Installer", font=f_h, fill=(242, 242, 238, 255))
-        sd.text((rx0, 49), "Zero terminal · 0.00% idle CPU in tray", font=f_m, fill=(148, 148, 142, 255))
+        sd.text((rx0, 49), "Zero terminal · ~2 MB tray RAM · 0.00% CPU", font=f_m, fill=(148, 148, 142, 255))
 
         # Armed vs Paused tray badges
         sd.rounded_rectangle((rx0, 76, rx1, 168), radius=8, fill=(24, 25, 24, 255), outline=(48, 49, 47, 255), width=1)

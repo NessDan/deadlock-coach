@@ -11,12 +11,15 @@
 #include <objidl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +59,27 @@ struct MsiHandleGuard {
   MsiHandleGuard& operator=(const MsiHandleGuard&) = delete;
 };
 
+struct DirEntry {
+  std::wstring rel_key;      // generic lowercase-free relative key e.g. "_internal/PIL"
+  std::wstring dir_id;       // e.g. "Dir_0001"
+  std::wstring parent_id;    // "INSTALLDIR" or parent dir_id
+  std::wstring default_dir;  // "D00001|PIL"
+  std::wstring comp_id;      // empty if dir contains 0 direct files
+  std::wstring comp_guid;
+  std::wstring key_path_file_id;
+};
+
+struct FileEntry {
+  std::wstring file_id;
+  std::wstring comp_id;
+  std::wstring msi_filename;  // "SHORT|Long" or strict 8.3
+  std::wstring ddf_source;    // path written into makecab .ddf
+  std::wstring version;
+  std::wstring language;
+  uint32_t file_size = 0;
+  int sequence = 0;
+};
+
 std::string wide_to_utf8(std::wstring_view w) {
   if (w.empty()) return {};
   const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
@@ -65,6 +89,37 @@ std::string wide_to_utf8(std::wstring_view w) {
   WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr,
                       nullptr);
   return out;
+}
+
+std::wstring to_lower_copy(std::wstring_view s) {
+  std::wstring out(s);
+  for (wchar_t& ch : out) {
+    ch = static_cast<wchar_t>(std::towlower(ch));
+  }
+  return out;
+}
+
+std::wstring zero_pad(int value, int width) {
+  wchar_t buf[32]{};
+  std::swprintf(buf, 32, L"%0*d", width, value);
+  return buf;
+}
+
+std::wstring make_short_ext(const std::wstring& filename) {
+  const size_t dot = filename.find_last_of(L'.');
+  if (dot == std::wstring::npos || dot + 1 >= filename.size()) {
+    return {};
+  }
+  std::wstring ext;
+  for (size_t i = dot + 1; i < filename.size() && ext.size() < 3; ++i) {
+    const wchar_t ch = filename[i];
+    if ((ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z')) {
+      ext.push_back(ch);
+    } else if (ch >= L'a' && ch <= L'z') {
+      ext.push_back(static_cast<wchar_t>(ch - L'a' + L'A'));
+    }
+  }
+  return ext.empty() ? std::wstring{} : (L"." + ext);
 }
 
 uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed) {
@@ -189,9 +244,8 @@ bool insert_sequence(MSIHANDLE db, const wchar_t* table, const wchar_t* action,
   return true;
 }
 
-bool run_makecab(const std::filesystem::path& temp_dir, const std::filesystem::path& exe_path,
-                 const std::filesystem::path& license_path,
-                 const std::filesystem::path& readme_path, std::filesystem::path& out_cab_path) {
+bool run_makecab(const std::filesystem::path& temp_dir, const std::filesystem::path& working_dir,
+                 const std::vector<FileEntry>& files, std::filesystem::path& out_cab_path) {
   const std::filesystem::path ddf_path = temp_dir / L"deadlock_coach.ddf";
   out_cab_path = temp_dir / L"dlcoach.cab";
 
@@ -205,14 +259,13 @@ bool run_makecab(const std::filesystem::path& temp_dir, const std::filesystem::p
     ddf << ".Set Compress=on\r\n";
     ddf << ".Set CompressionType=MSZIP\r\n";
     ddf << ".Set MaxDiskSize=0\r\n";
+    ddf << ".Set MaxCabinetSize=0\r\n";
+    ddf << ".Set FolderSizeThreshold=0\r\n";
     ddf << ".Set InfFileName=NUL\r\n";
     ddf << ".Set RptFileName=NUL\r\n";
-    ddf << "\"" << wide_to_utf8(std::filesystem::absolute(exe_path).wstring())
-        << "\" DeadlockCoachExe\r\n";
-    ddf << "\"" << wide_to_utf8(std::filesystem::absolute(license_path).wstring())
-        << "\" LicenseFile\r\n";
-    ddf << "\"" << wide_to_utf8(std::filesystem::absolute(readme_path).wstring())
-        << "\" ReadmeFile\r\n";
+    for (const auto& f : files) {
+      ddf << "\"" << wide_to_utf8(f.ddf_source) << "\" " << wide_to_utf8(f.file_id) << "\r\n";
+    }
   }
 
   wchar_t sys_dir[MAX_PATH]{};
@@ -223,12 +276,13 @@ bool run_makecab(const std::filesystem::path& temp_dir, const std::filesystem::p
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
+  const std::wstring cwd_w = std::filesystem::absolute(working_dir).wstring();
   if (!CreateProcessW(makecab_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                      nullptr, temp_dir.c_str(), &si, &pi)) {
+                      nullptr, cwd_w.c_str(), &si, &pi)) {
     std::wcerr << L"[make_msi] CreateProcessW(makecab.exe) failed: " << GetLastError() << L"\n";
     return false;
   }
-  WaitForSingleObject(pi.hProcess, 180000);
+  WaitForSingleObject(pi.hProcess, 300000);
   DWORD exit_code = 1;
   GetExitCodeProcess(pi.hProcess, &exit_code);
   CloseHandle(pi.hThread);
@@ -293,7 +347,8 @@ bool set_summary_info(MSIHANDLE db, const std::wstring& package_code) {
 
 int wmain(int argc, wchar_t* argv[]) {
   std::filesystem::path out_msi;
-  std::wstring version = L"1.0.0";
+  std::wstring version = L"1.0.2";
+  std::filesystem::path app_dir;
   std::filesystem::path exe_path;
   std::filesystem::path license_path;
   std::filesystem::path readme_path;
@@ -307,6 +362,8 @@ int wmain(int argc, wchar_t* argv[]) {
       if (const wchar_t* v = next()) out_msi = v;
     } else if (arg == L"--version") {
       if (const wchar_t* v = next()) version = v;
+    } else if (arg == L"--app-dir") {
+      if (const wchar_t* v = next()) app_dir = v;
     } else if (arg == L"--exe") {
       if (const wchar_t* v = next()) exe_path = v;
     } else if (arg == L"--license") {
@@ -320,10 +377,15 @@ int wmain(int argc, wchar_t* argv[]) {
     }
   }
 
+  if (!app_dir.empty() && exe_path.empty()) {
+    exe_path = app_dir / L"DeadlockCoach.exe";
+  }
+
   if (out_msi.empty() || exe_path.empty() || license_path.empty() || readme_path.empty() ||
       icon_path.empty() || ca_dll_path.empty()) {
-    std::wcerr << L"Usage: deadlock_make_msi --out <msi> --version <X.Y.Z> --exe <exe> "
-                  L"--license <license> --readme <readme> --icon <ico> --ca-dll <dll>\n";
+    std::wcerr << L"Usage: deadlock_make_msi --out <msi> --version <X.Y.Z> "
+                  L"(--app-dir <dir> | --exe <exe>) --license <license> --readme <readme> "
+                  L"--icon <ico> --ca-dll <dll>\n";
     return 1;
   }
 
@@ -339,6 +401,9 @@ int wmain(int argc, wchar_t* argv[]) {
     std::filesystem::create_directories(out_msi.parent_path(), ec);
   }
   const std::filesystem::path abs_out_msi = std::filesystem::absolute(out_msi);
+  const std::filesystem::path abs_app_dir =
+      app_dir.empty() ? std::filesystem::absolute(exe_path).parent_path()
+                      : std::filesystem::absolute(app_dir);
 
   wchar_t temp_root[MAX_PATH]{};
   GetTempPathW(MAX_PATH, temp_root);
@@ -353,8 +418,145 @@ int wmain(int argc, wchar_t* argv[]) {
     std::filesystem::remove_all(temp_dir, rem_ec);
   };
 
+  // Build deterministic directory & file manifest
+  std::vector<DirEntry> dirs;
+  std::map<std::wstring, size_t> dir_index_by_rel;
+  std::vector<FileEntry> files;
+
+  const std::wstring exe_version = version + L".0";
+  {
+    FileEntry fe;
+    fe.file_id = L"DeadlockCoachExe";
+    fe.comp_id = L"CompMain";
+    fe.msi_filename = L"DLCOACH.EXE|DeadlockCoach.exe";
+    fe.ddf_source = app_dir.empty() ? std::filesystem::absolute(exe_path).wstring()
+                                    : L"DeadlockCoach.exe";
+    fe.version = exe_version;
+    fe.language = L"1033";
+    fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(exe_path));
+    fe.sequence = 1;
+    files.push_back(std::move(fe));
+  }
+  {
+    FileEntry fe;
+    fe.file_id = L"LicenseFile";
+    fe.comp_id = L"CompMain";
+    fe.msi_filename = L"LICENSE";
+    fe.ddf_source = std::filesystem::absolute(license_path).wstring();
+    fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(license_path));
+    fe.sequence = 2;
+    files.push_back(std::move(fe));
+  }
+  {
+    FileEntry fe;
+    fe.file_id = L"ReadmeFile";
+    fe.comp_id = L"CompMain";
+    fe.msi_filename = L"README.MD|README.md";
+    fe.ddf_source = std::filesystem::absolute(readme_path).wstring();
+    fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(readme_path));
+    fe.sequence = 3;
+    files.push_back(std::move(fe));
+  }
+
+  if (!app_dir.empty()) {
+    std::vector<std::filesystem::path> rel_dirs;
+    std::vector<std::filesystem::path> rel_files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(abs_app_dir)) {
+      const auto rel = std::filesystem::relative(entry.path(), abs_app_dir);
+      if (entry.is_directory()) {
+        rel_dirs.push_back(rel);
+      } else if (entry.is_regular_file()) {
+        rel_files.push_back(rel);
+      }
+    }
+
+    auto sort_by_depth_then_lex = [](const std::filesystem::path& a,
+                                     const std::filesystem::path& b) {
+      const std::wstring as = a.generic_wstring();
+      const std::wstring bs = b.generic_wstring();
+      const auto ad = std::count(as.begin(), as.end(), L'/');
+      const auto bd = std::count(bs.begin(), bs.end(), L'/');
+      if (ad != bd) return ad < bd;
+      return as < bs;
+    };
+    std::sort(rel_dirs.begin(), rel_dirs.end(), sort_by_depth_then_lex);
+    std::sort(rel_files.begin(), rel_files.end(),
+              [](const std::filesystem::path& a, const std::filesystem::path& b) {
+                return a.generic_wstring() < b.generic_wstring();
+              });
+
+    int dir_num = 0;
+    for (const auto& rd : rel_dirs) {
+      const std::wstring rel_key = rd.generic_wstring();
+      if (rel_key.empty() || rel_key == L".") continue;
+      ++dir_num;
+      DirEntry de;
+      de.rel_key = rel_key;
+      de.dir_id = L"Dir_" + zero_pad(dir_num, 4);
+      const auto parent_rel = rd.parent_path().generic_wstring();
+      if (parent_rel.empty() || parent_rel == L".") {
+        de.parent_id = L"INSTALLDIR";
+      } else {
+        auto it = dir_index_by_rel.find(parent_rel);
+        if (it == dir_index_by_rel.end()) {
+          std::wcerr << L"[make_msi] Missing parent directory for " << rel_key << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+        de.parent_id = dirs[it->second].dir_id;
+      }
+      de.default_dir = L"D" + zero_pad(dir_num, 5) + L"|" + rd.filename().wstring();
+      dir_index_by_rel[rel_key] = dirs.size();
+      dirs.push_back(std::move(de));
+    }
+
+    int seq = 3;
+    int comp_num = 0;
+    for (const auto& rf : rel_files) {
+      const std::wstring rel_generic = rf.generic_wstring();
+      const std::wstring lower_rel = to_lower_copy(rel_generic);
+      if (lower_rel == L"deadlockcoach.exe" || lower_rel == L"license" ||
+          lower_rel == L"readme.md") {
+        continue;
+      }
+
+      ++seq;
+      const std::wstring file_id = L"F" + zero_pad(seq, 5);
+      const std::wstring fname = rf.filename().wstring();
+      const std::wstring parent_rel = rf.parent_path().generic_wstring();
+
+      std::wstring comp_id = L"CompMain";
+      if (!parent_rel.empty() && parent_rel != L".") {
+        auto it = dir_index_by_rel.find(parent_rel);
+        if (it == dir_index_by_rel.end()) {
+          std::wcerr << L"[make_msi] Missing directory entry for file " << rel_generic << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+        DirEntry& de = dirs[it->second];
+        if (de.comp_id.empty()) {
+          ++comp_num;
+          de.comp_id = L"Comp_" + zero_pad(comp_num, 4);
+          de.comp_guid = make_deterministic_guid(
+              "NessDan.DeadlockCoach.Comp:" + wide_to_utf8(de.rel_key), nullptr, 0);
+          de.key_path_file_id = file_id;
+        }
+        comp_id = de.comp_id;
+      }
+
+      FileEntry fe;
+      fe.file_id = file_id;
+      fe.comp_id = comp_id;
+      fe.msi_filename = L"F" + zero_pad(seq, 5) + make_short_ext(fname) + L"|" + fname;
+      fe.ddf_source = rf.wstring();  // relative path inside abs_app_dir (keeps .ddf lines short!)
+      fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(abs_app_dir / rf));
+      fe.sequence = seq;
+      files.push_back(std::move(fe));
+    }
+  }
+
   std::filesystem::path cab_path;
-  if (!run_makecab(temp_dir, exe_path, license_path, readme_path, cab_path)) {
+  if (!run_makecab(temp_dir, abs_app_dir, files, cab_path)) {
     cleanup_temp();
     return 1;
   }
@@ -368,10 +570,6 @@ int wmain(int argc, wchar_t* argv[]) {
   const std::wstring product_code = product_code_for_version(version);
   const std::wstring package_code = make_deterministic_guid(
       "NessDan.DeadlockCoach.Package:" + wide_to_utf8(version), cab_bytes.data(), cab_bytes.size());
-
-  const uintmax_t exe_size = std::filesystem::file_size(exe_path);
-  const uintmax_t lic_size = std::filesystem::file_size(license_path);
-  const uintmax_t readme_size = std::filesystem::file_size(readme_path);
 
   DeleteFileW(abs_out_msi.c_str());
 
@@ -405,10 +603,10 @@ int wmain(int argc, wchar_t* argv[]) {
       exec_sql(db.handle,
                L"CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, "
                L"`FileName` CHAR(255) NOT NULL LOCALIZABLE, `FileSize` LONG NOT NULL, `Version` "
-               L"CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` SHORT NOT NULL "
+               L"CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` LONG NOT NULL "
                L"PRIMARY KEY `File`)") &&
       exec_sql(db.handle,
-               L"CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, "
+               L"CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` LONG NOT NULL, "
                L"`DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), "
                L"`Source` CHAR(72) PRIMARY KEY `DiskId`)") &&
       exec_sql(db.handle,
@@ -495,20 +693,10 @@ int wmain(int argc, wchar_t* argv[]) {
           L"`Condition`, `KeyPath`) VALUES ('CompShortcut', '") +
       kCompShortcutGuid + L"', 'ProgramMenuFolder', 260, '', 'RegInstallMarker')";
 
-  const std::wstring exe_version = version + L".0";
-  const std::wstring file_exe_sql =
-      L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, "
-      L"`Attributes`, `Sequence`) VALUES ('DeadlockCoachExe', 'CompMain', "
-      L"'DLCOACH.EXE|DeadlockCoach.exe', " +
-      std::to_wstring(exe_size) + L", '" + exe_version + L"', '1033', 16384, 1)";
-  const std::wstring file_lic_sql =
-      L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, "
-      L"`Attributes`, `Sequence`) VALUES ('LicenseFile', 'CompMain', 'LICENSE', " +
-      std::to_wstring(lic_size) + L", '', '', 16384, 2)";
-  const std::wstring file_readme_sql =
-      L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, "
-      L"`Attributes`, `Sequence`) VALUES ('ReadmeFile', 'CompMain', 'README.MD|README.md', " +
-      std::to_wstring(readme_size) + L", '', '', 16384, 3)";
+  const std::wstring media_sql =
+      L"INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, "
+      L"`VolumeLabel`, `Source`) VALUES (1, " +
+      std::to_wstring(files.size()) + L", '', '#dlcoach.cab', '', '')";
 
   const std::wstring upgrade_old_sql =
       std::wstring(
@@ -521,7 +709,7 @@ int wmain(int argc, wchar_t* argv[]) {
           L"`Attributes`, `Remove`, `ActionProperty`) VALUES ('") +
       kUpgradeCode + L"', '" + version + L"', '', '', 2, '', 'NEWERPRODUCTFOUND')";
 
-  const bool rows_ok =
+  const bool base_rows_ok =
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
                L"('TARGETDIR', '', 'SourceDir')") &&
@@ -547,11 +735,7 @@ int wmain(int argc, wchar_t* argv[]) {
       exec_sql(db.handle,
                L"INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('MainFeature', "
                L"'CompShortcut')") &&
-      exec_sql(db.handle, file_exe_sql.c_str()) && exec_sql(db.handle, file_lic_sql.c_str()) &&
-      exec_sql(db.handle, file_readme_sql.c_str()) &&
-      exec_sql(db.handle,
-               L"INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, "
-               L"`VolumeLabel`, `Source`) VALUES (1, 3, '', '#dlcoach.cab', '', '')") &&
+      exec_sql(db.handle, media_sql.c_str()) &&
       exec_sql(
           db.handle,
           L"INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, "
@@ -584,9 +768,119 @@ int wmain(int argc, wchar_t* argv[]) {
                L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES "
                L"('CleanupStartupRegistry', 65, 'DeadlockCoachCaDll', 'CleanupStartupRunKey')");
 
-  if (!rows_ok) {
+  if (!base_rows_ok) {
     cleanup_temp();
     return 1;
+  }
+
+  // Parameterized batch inserts for dynamic --onedir Directory, Component, FeatureComponents, File, RemoveFile
+  {
+    MsiHandleGuard dir_view, comp_view, fc_view, rf_view, file_view;
+    if (MsiDatabaseOpenViewW(
+            db.handle, L"SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`",
+            &dir_view.handle) != ERROR_SUCCESS ||
+        MsiViewExecute(dir_view.handle, 0) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(
+            db.handle,
+            L"SELECT `Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, "
+            L"`KeyPath` FROM `Component`",
+            &comp_view.handle) != ERROR_SUCCESS ||
+        MsiViewExecute(comp_view.handle, 0) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(
+            db.handle, L"SELECT `Feature_`, `Component_` FROM `FeatureComponents`",
+            &fc_view.handle) != ERROR_SUCCESS ||
+        MsiViewExecute(fc_view.handle, 0) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(
+            db.handle,
+            L"SELECT `FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode` FROM "
+            L"`RemoveFile`",
+            &rf_view.handle) != ERROR_SUCCESS ||
+        MsiViewExecute(rf_view.handle, 0) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(
+            db.handle,
+            L"SELECT `File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, "
+            L"`Attributes`, `Sequence` FROM `File`",
+            &file_view.handle) != ERROR_SUCCESS ||
+        MsiViewExecute(file_view.handle, 0) != ERROR_SUCCESS) {
+      std::wcerr << L"[make_msi] Failed opening batch insert views.\n";
+      cleanup_temp();
+      return 1;
+    }
+
+    int rf_idx = 0;
+    for (const auto& de : dirs) {
+      {
+        MsiHandleGuard rec(MsiCreateRecord(3));
+        MsiRecordSetStringW(rec.handle, 1, de.dir_id.c_str());
+        MsiRecordSetStringW(rec.handle, 2, de.parent_id.c_str());
+        MsiRecordSetStringW(rec.handle, 3, de.default_dir.c_str());
+        if (MsiViewModify(dir_view.handle, MSIMODIFY_INSERT, rec.handle) != ERROR_SUCCESS) {
+          std::wcerr << L"[make_msi] Failed inserting Directory " << de.dir_id << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+      }
+      if (!de.comp_id.empty()) {
+        MsiHandleGuard rec(MsiCreateRecord(6));
+        MsiRecordSetStringW(rec.handle, 1, de.comp_id.c_str());
+        MsiRecordSetStringW(rec.handle, 2, de.comp_guid.c_str());
+        MsiRecordSetStringW(rec.handle, 3, de.dir_id.c_str());
+        MsiRecordSetInteger(rec.handle, 4, 256);  // msidbComponentAttributes64bit
+        MsiRecordSetStringW(rec.handle, 5, L"");
+        MsiRecordSetStringW(rec.handle, 6, de.key_path_file_id.c_str());
+        if (MsiViewModify(comp_view.handle, MSIMODIFY_INSERT, rec.handle) != ERROR_SUCCESS) {
+          std::wcerr << L"[make_msi] Failed inserting Component " << de.comp_id << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+
+        MsiHandleGuard fc_rec(MsiCreateRecord(2));
+        MsiRecordSetStringW(fc_rec.handle, 1, L"MainFeature");
+        MsiRecordSetStringW(fc_rec.handle, 2, de.comp_id.c_str());
+        if (MsiViewModify(fc_view.handle, MSIMODIFY_INSERT, fc_rec.handle) != ERROR_SUCCESS) {
+          std::wcerr << L"[make_msi] Failed inserting FeatureComponents " << de.comp_id << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+      }
+      {
+        ++rf_idx;
+        const std::wstring rf_key = L"CleanDir_" + zero_pad(rf_idx, 4);
+        MsiHandleGuard rf_rec(MsiCreateRecord(5));
+        MsiRecordSetStringW(rf_rec.handle, 1, rf_key.c_str());
+        MsiRecordSetStringW(rf_rec.handle, 2, L"CompShortcut");
+        MsiRecordSetStringW(rf_rec.handle, 3, L"");
+        MsiRecordSetStringW(rf_rec.handle, 4, de.dir_id.c_str());
+        MsiRecordSetInteger(rf_rec.handle, 5, 2);  // remove on uninstall
+        if (MsiViewModify(rf_view.handle, MSIMODIFY_INSERT, rf_rec.handle) != ERROR_SUCCESS) {
+          std::wcerr << L"[make_msi] Failed inserting RemoveFile " << rf_key << L"\n";
+          cleanup_temp();
+          return 1;
+        }
+      }
+    }
+
+    for (const auto& fe : files) {
+      MsiHandleGuard rec(MsiCreateRecord(8));
+      MsiRecordSetStringW(rec.handle, 1, fe.file_id.c_str());
+      MsiRecordSetStringW(rec.handle, 2, fe.comp_id.c_str());
+      MsiRecordSetStringW(rec.handle, 3, fe.msi_filename.c_str());
+      MsiRecordSetInteger(rec.handle, 4, static_cast<int>(fe.file_size));
+      if (!fe.version.empty()) {
+        MsiRecordSetStringW(rec.handle, 5, fe.version.c_str());
+      }
+      if (!fe.language.empty()) {
+        MsiRecordSetStringW(rec.handle, 6, fe.language.c_str());
+      }
+      MsiRecordSetInteger(rec.handle, 7, 16384);  // msidbFileAttributesCompressed
+      MsiRecordSetInteger(rec.handle, 8, fe.sequence);
+      if (MsiViewModify(file_view.handle, MSIMODIFY_INSERT, rec.handle) != ERROR_SUCCESS) {
+        std::wcerr << L"[make_msi] Failed inserting File " << fe.file_id << L" ("
+                   << fe.msi_filename << L")\n";
+        cleanup_temp();
+        return 1;
+      }
+    }
   }
 
   const bool streams_ok =
@@ -665,6 +959,8 @@ int wmain(int argc, wchar_t* argv[]) {
   cleanup_temp();
 
   std::wcout << L"Built MSI: " << abs_out_msi.wstring() << L"\n";
+  std::wcout << L"Files packed: " << files.size() << L" across " << (dirs.size() + 1)
+             << L" directories\n";
   std::wcout << L"ProductCode: " << product_code << L"\n";
   std::wcout << L"UpgradeCode: " << kUpgradeCode << L"\n";
   std::wcout << L"PackageCode: " << package_code << L"\n";

@@ -1,12 +1,15 @@
-"""OpenMic-inspired native Win32 Desktop Studio Window & System Tray app for Deadlock Coach.
+"""OpenMic-inspired ultra-lightweight native Win32 Desktop Studio & System Tray host for Deadlock Coach.
 
-- Double-click standalone Windows desktop experience (`DeadlockCoach.exe`) — zero terminal required.
+- Strict zero-third-party top-level imports: launching `--minimized` in the Windows system tray
+  uses ONLY Python stdlib + pure 64-bit `ctypes` Win32 (zero NumPy, zero Pillow, zero WinRT OCR,
+  zero requests, zero ML models loaded in RAM while Deadlock is closed).
+- On-demand `--hud-worker` subprocess lifecycle: detects Deadlock via `FindWindowW` (`0.0000%` CPU)
+  and spawns the ML/OCR HUD engine ONLY while Deadlock is running, then terminates it cleanly once
+  Deadlock closes so the OS reclaims 100% of ML/NumPy/WinRT memory back to the system.
+- Lazy Pillow-only Studio renderer (zero NumPy: uses Pillow's C `tobytes("raw", "BGRA")`) plus
+  `SetProcessWorkingSetSize(-1, -1)` working-set trimming on tray idle & window hide.
 - Single-instance Mutex + IPC events (`Local\\DeadlockCoach_Instance_Mutex`, `Show`, `Quit`) so
   second launches bring up the existing window and MSI upgrades/uninstalls exit cleanly.
-- Native Win32 Dark-Mode window (`DwmSetWindowAttribute`) + `Shell_NotifyIconW` system tray icon
-  that idles at 0.00% CPU when minimized to the tray.
-- Zero-config persistence in `%LOCALAPPDATA%\\DeadlockCoach\\settings.json` and optional
-  self-healing Windows Startup (`HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`).
 """
 
 from __future__ import annotations
@@ -15,52 +18,29 @@ import argparse
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+import gc
 import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
-from typing import Any
-
-import numpy as np
-from PIL import Image, ImageDraw
-
-from deadlock.api_client import DeadlockAPIClient, default_app_data_dir
-from deadlock.contact_sheets import draw_centered_text, load_font, measure_text, truncate_text
-from deadlock.item_recommender import (
-    LiveHudState,
-    LiveRecommendation,
-    RecommendedItem,
-    build_shop_catalog,
-    recommend_items,
-)
-from deadlock.live_overlay import (
-    CARD_SIZE,
-    MINI_PILL_SIZE,
-    LiveHudController,
-    _draw_optically_centered_pill,
-    _draw_vertically_centered_left_text,
-    _rounded_mask,
-    enable_per_monitor_dpi_awareness,
-    render_combat_mini_pill,
-    render_live_hud_card,
-    run_live_hud,
-)
-from deadlock.tab_vision import LocalOcrReader
+from typing import Any, Callable
 
 APP_NAME = "Deadlock Coach"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 STUDIO_SIZE: tuple[int, int] = (488, 434)
+CARD_SIZE: tuple[int, int] = (300, 194)
+MINI_PILL_SIZE: tuple[int, int] = (300, 70)
 
 _MUTEX_NAME = "Local\\DeadlockCoach_Instance_Mutex"
 _SHOW_EVENT_NAME = "Local\\DeadlockCoach_Show_Event"
 _QUIT_EVENT_NAME = "Local\\DeadlockCoach_Quit_Event"
 _STARTUP_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_VALUE_NAME = "DeadlockCoach"
-
-_RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
 # Warm-obsidian Anime.js / OpenMic Studio palette
 _STUDIO_BG = (20, 20, 19, 255)
@@ -78,6 +58,13 @@ _STUDIO_AMBER = (242, 166, 90, 255)
 _STUDIO_AMBER_BG = (45, 33, 20, 255)
 _STUDIO_AMBER_BORDER = (156, 102, 48, 255)
 
+_FONT_PATHS: dict[str, tuple[str, ...]] = {
+    "regular": (r"C:\Windows\Fonts\segoeui.ttf",),
+    "bold": (r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\segoeui.ttf"),
+    "mono": (r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\segoeui.ttf"),
+    "mono_bold": (r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf"),
+}
+
 
 @dataclass
 class DesktopSettings:
@@ -88,6 +75,19 @@ class DesktopSettings:
     combat_pill: bool = True
     close_to_tray: bool = True
     start_with_windows: bool = False
+
+
+def default_app_data_dir() -> Path:
+    """Pure-stdlib cache/config root (`%LOCALAPPDATA%\\DeadlockCoach` when frozen, `<repo>/.cache` from source)."""
+    env_override = os.environ.get("DEADLOCK_COACH_DATA_DIR")
+    if env_override and env_override.strip():
+        return Path(env_override.strip())
+    if getattr(sys, "frozen", False):
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            return Path(local_app) / "DeadlockCoach"
+        return Path.home() / "AppData" / "Local" / "DeadlockCoach"
+    return Path(__file__).resolve().parent.parent / ".cache"
 
 
 def settings_file_path(app_data_dir: Path | None = None) -> Path:
@@ -159,8 +159,205 @@ def sync_windows_startup_registry(enabled: bool, command_str: str | None = None)
         return False
 
 
-def build_app_icon_image(size: int = 256, *, state: str = "armed") -> Image.Image:
+def trim_process_working_set() -> None:
+    """Run GC and ask Windows to trim cold pages from this process's working set (OpenMic pattern)."""
+    gc.collect()
+    if sys.platform != "win32":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+        k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def _enable_dpi_awareness_stdlib() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        u32 = ctypes.windll.user32
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _is_deadlock_window_open_ctypes() -> bool:
+    """Check if Deadlock is open anywhere on Windows (`< 1 us`, zero OpenProcess, zero third-party deps)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        for title in ("Deadlock", "Project8", "Citadel"):
+            if u32.FindWindowW("SDL_app", title):
+                return True
+            if u32.FindWindowW(None, title):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _read_cached_patch_summary(app_data_dir: Path | None = None) -> dict[str, Any]:
+    """Read compact patch metadata strictly from local `patch_sync_state.json` (0 heavy imports)."""
+    root = app_data_dir if app_data_dir is not None else default_app_data_dir()
+    state_path = root / "analytics" / "patch_sync_state.json"
+    summary: dict[str, Any] = {
+        "patch_label": "Current Patch",
+        "shop_item_count": 225,
+        "playable_hero_count": 44,
+    }
+    if not state_path.is_file():
+        return summary
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return summary
+        p_iso = str(raw.get("last_patch_iso") or "").strip()
+        if p_iso:
+            summary["patch_label"] = f"Patch {p_iso}"
+        item_cnt = int(raw.get("shop_item_count") or len(raw.get("item_icon_urls") or {}) or 0)
+        hero_cnt = int(raw.get("playable_hero_count") or len(raw.get("hero_card_urls") or {}) or 0)
+        if item_cnt > 0:
+            summary["shop_item_count"] = item_cnt
+        if hero_cnt > 0:
+            summary["playable_hero_count"] = hero_cnt
+    except (OSError, ValueError, TypeError):
+        pass
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Lazy Pillow Studio & Icon Renderers (NEVER imported at tray startup; ZERO NumPy)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=32)
+def _studio_load_font(role: str = "regular", size: int = 14) -> Any:
+    from PIL import ImageFont
+
+    candidates = _FONT_PATHS.get(role, _FONT_PATHS["regular"])
+    for path_str in candidates:
+        p = Path(path_str)
+        if p.is_file():
+            try:
+                return ImageFont.truetype(str(p), size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _studio_measure_text(draw: Any, text: str, font: Any) -> tuple[float, float, tuple[int, int, int, int]]:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    x0, y0, x1, y1 = bbox
+    return (float(x1 - x0), float(y1 - y0), bbox)
+
+
+def _studio_truncate_text(draw: Any, text: str, font: Any, max_width: float) -> str:
+    if not text:
+        return ""
+    w, _, _ = _studio_measure_text(draw, text, font)
+    if w <= max_width:
+        return text
+    ellipsis = "..."
+    ew, _, _ = _studio_measure_text(draw, ellipsis, font)
+    if ew >= max_width:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cw, _, _ = _studio_measure_text(draw, text[:mid].rstrip() + ellipsis, font)
+        if cw <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ellipsis
+
+
+def _studio_draw_centered_text(
+    draw: Any,
+    box: tuple[float, float, float, float],
+    text: str,
+    font: Any,
+    fill: tuple[int, int, int, int],
+) -> tuple[float, float, float, float]:
+    bx0, by0, bx1, by1 = draw.textbbox((0, 0), text, font=font)
+    x0, y0, x1, y1 = box
+    draw_x = (float(x0) + float(x1)) / 2.0 - (float(bx0) + float(bx1)) / 2.0
+    draw_y = (float(y0) + float(y1)) / 2.0 - (float(by0) + float(by1)) / 2.0
+    draw.text((draw_x, draw_y), text, font=font, fill=fill)
+    return (draw_x + bx0, draw_y + by0, draw_x + bx1, draw_y + by1)
+
+
+def _studio_draw_vertically_centered_left_text(
+    draw: Any,
+    x: float,
+    y0: float,
+    y1: float,
+    text: str,
+    font: Any,
+    fill: tuple[int, int, int, int],
+) -> tuple[float, float, float, float]:
+    bx0, by0, bx1, by1 = draw.textbbox((0, 0), text, font=font)
+    draw_x = float(x) - float(bx0)
+    draw_y = (float(y0) + float(y1)) / 2.0 - (float(by0) + float(by1)) / 2.0
+    draw.text((draw_x, draw_y), text, font=font, fill=fill)
+    return (draw_x + bx0, draw_y + by0, draw_x + bx1, draw_y + by1)
+
+
+def _studio_draw_optically_centered_pill(
+    draw: Any,
+    x: int,
+    y: int,
+    text: str,
+    *,
+    font: Any,
+    bg: tuple[int, int, int, int],
+    border: tuple[int, int, int, int],
+    fg: tuple[int, int, int, int],
+    pad_x: int = 8,
+    height: int = 22,
+    radius: int = 5,
+    layout_records: list[dict[str, Any]] | None = None,
+    pill_id: str = "",
+) -> int:
+    ink_w, _, _ = _studio_measure_text(draw, text, font)
+    pw = int(math.ceil(ink_w)) + pad_x * 2
+    box = (float(x), float(y), float(x + pw), float(y + height))
+    draw.rounded_rectangle(box, radius=radius, fill=bg, outline=border, width=1)
+    ink_box = _studio_draw_centered_text(draw, box, text, font, fg)
+    if layout_records is not None:
+        layout_records.append(
+            {
+                "id": pill_id or text,
+                "text": text,
+                "box": box,
+                "ink_box": ink_box,
+            }
+        )
+    return pw
+
+
+def build_app_icon_image(size: int = 256, *, state: str = "armed") -> Any:
     """Render the crisp warm-obsidian Deadlock Coach squircle app/tray icon at any size."""
+    from PIL import Image, ImageDraw
+
+    resample_lanczos = getattr(Image, "Resampling", Image).LANCZOS
     sz = max(16, int(size))
     ss = 4 if sz <= 64 else 2
     s = sz * ss
@@ -185,7 +382,6 @@ def build_app_icon_image(size: int = 256, *, state: str = "armed") -> Image.Imag
 
     cx = (s - 1) * 0.5
     cy = (s - 1) * 0.5
-    # Stylized geometric tactical diamond + 4 reticle ticks + inner gold keystone
     r_outer = s * 0.285
     diamond = [
         (cx, cy - r_outer),
@@ -199,14 +395,13 @@ def build_app_icon_image(size: int = 256, *, state: str = "armed") -> Image.Imag
     r_dot = s * 0.095
     d.ellipse((cx - r_dot, cy - r_dot, cx + r_dot, cy + r_dot), fill=accent_c)
 
-    # Four subtle tactical cardinal ticks extending outward from the diamond vertices
     t0 = r_outer + s * 0.04
     t1 = r_outer + s * 0.115
     tw = max(2, int(round(s * 0.045)))
     for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
         d.line((cx + dx * t0, cy + dy * t0, cx + dx * t1, cy + dy * t1), fill=ring_c, width=tw)
 
-    return img.resize((sz, sz), _RESAMPLE_LANCZOS)
+    return img.resize((sz, sz), resample_lanczos)
 
 
 def write_app_ico(dest_path: Path) -> Path:
@@ -219,7 +414,7 @@ def write_app_ico(dest_path: Path) -> Path:
 
 
 def _draw_toggle_switch(
-    draw: ImageDraw.ImageDraw,
+    draw: Any,
     x0: int,
     y0: int,
     is_on: bool,
@@ -250,8 +445,10 @@ def render_studio_window_image(
     *,
     hovered_control: str | None = None,
     out_layout: dict[str, Any] | None = None,
-) -> Image.Image:
+) -> Any:
     """Render the warm-obsidian `488x434` Deadlock Coach Desktop Studio UI at 1:1 physical pixels."""
+    from PIL import Image, ImageDraw
+
     st = status or {}
     w, h = STUDIO_SIZE
     img = Image.new("RGBA", (w, h), _STUDIO_BG)
@@ -260,12 +457,12 @@ def render_studio_window_image(
     controls: list[dict[str, Any]] = []
     pills: list[dict[str, Any]] = []
 
-    f_title = load_font("bold", 17)
-    f_sub = load_font("mono", 10)
-    f_badge = load_font("mono_bold", 10)
-    f_row_title = load_font("bold", 12)
-    f_row_sub = load_font("regular", 11)
-    f_btn = load_font("mono_bold", 11)
+    f_title = _studio_load_font("bold", 17)
+    f_sub = _studio_load_font("mono", 10)
+    f_badge = _studio_load_font("mono_bold", 10)
+    f_row_title = _studio_load_font("bold", 12)
+    f_row_sub = _studio_load_font("regular", 11)
+    f_btn = _studio_load_font("mono_bold", 11)
 
     pad = 18
     inner_w = w - pad * 2
@@ -277,8 +474,8 @@ def render_studio_window_image(
 
     app_ic = build_app_icon_image(30, state=("paused" if paused else "armed"))
     img.alpha_composite(app_ic, (pad, 14))
-    _draw_vertically_centered_left_text(draw, pad + 39, 12, 33, APP_NAME, f_title, _STUDIO_INK_WHITE)
-    _draw_vertically_centered_left_text(
+    _studio_draw_vertically_centered_left_text(draw, pad + 39, 12, 33, APP_NAME, f_title, _STUDIO_INK_WHITE)
+    _studio_draw_vertically_centered_left_text(
         draw,
         pad + 39,
         32,
@@ -298,8 +495,8 @@ def render_studio_window_image(
         st_lbl = "ARMED"
         st_bg, st_bd, st_fg = _STUDIO_TEAL_BG, _STUDIO_TEAL_BORDER, _STUDIO_TEAL
 
-    st_w = int(math.ceil(measure_text(draw, st_lbl, f_badge)[0])) + 18
-    _draw_optically_centered_pill(
+    st_w = int(math.ceil(_studio_measure_text(draw, st_lbl, f_badge)[0])) + 18
+    _studio_draw_optically_centered_pill(
         draw,
         w - pad - st_w,
         18,
@@ -323,11 +520,11 @@ def render_studio_window_image(
 
     sync_busy = bool(st.get("sync_in_progress", False))
     ref_txt = "SYNCING..." if sync_busy else "REFRESH PATCH"
-    ref_w = int(math.ceil(measure_text(draw, ref_txt, f_badge)[0])) + 18
+    ref_w = int(math.ceil(_studio_measure_text(draw, ref_txt, f_badge)[0])) + 18
     ref_x0 = w - pad - 12 - ref_w
     ref_y0 = py0 + (py1 - py0 - 26) // 2
     ref_hov = hovered_control == "refresh_patch"
-    _draw_optically_centered_pill(
+    _studio_draw_optically_centered_pill(
         draw,
         ref_x0,
         ref_y0,
@@ -350,7 +547,7 @@ def render_studio_window_image(
     ocr_tag = "WinRT OCR ON" if st.get("ocr_available", True) else "Icon CV"
     max_info_w = max(120.0, float(ref_x0 - (pad + 12) - 10))
 
-    _draw_vertically_centered_left_text(
+    _studio_draw_vertically_centered_left_text(
         draw,
         pad + 12,
         py0 + 7,
@@ -359,16 +556,16 @@ def render_studio_window_image(
         f_badge,
         _STUDIO_TEAL,
     )
-    line1 = truncate_text(
+    line1 = _studio_truncate_text(
         draw,
         f"{patch_lbl} · {item_cnt} items · {hero_cnt} heroes",
         f_row_title,
         max_info_w,
     )
-    _draw_vertically_centered_left_text(draw, pad + 12, py0 + 22, py0 + 42, line1, f_row_title, _STUDIO_INK_WHITE)
+    _studio_draw_vertically_centered_left_text(draw, pad + 12, py0 + 22, py0 + 42, line1, f_row_title, _STUDIO_INK_WHITE)
     sub_msg = str(st.get("last_status_line") or f"{ocr_tag} · Click any card row to pin")
-    line2 = truncate_text(draw, sub_msg, f_row_sub, max_info_w)
-    _draw_vertically_centered_left_text(draw, pad + 12, py0 + 42, py0 + 58, line2, f_row_sub, _STUDIO_INK_MUTED)
+    line2 = _studio_truncate_text(draw, sub_msg, f_row_sub, max_info_w)
+    _studio_draw_vertically_centered_left_text(draw, pad + 12, py0 + 42, py0 + 58, line2, f_row_sub, _STUDIO_INK_MUTED)
 
     # --- 3. Five Tactile Toggle Rows ---
     rows = (
@@ -414,11 +611,23 @@ def render_studio_window_image(
         draw.rounded_rectangle((pad, ry, w - pad, ry + row_h), radius=7, fill=r_bg, outline=r_bd, width=1)
         _draw_toggle_switch(draw, w - pad - 12 - 38, ry + (row_h - 20) // 2, bool(is_on))
         avail_w = float(inner_w - 72)
-        _draw_vertically_centered_left_text(
-            draw, pad + 12, ry + 5, ry + 22, truncate_text(draw, title, f_row_title, avail_w), f_row_title, _STUDIO_INK_PRIMARY
+        _studio_draw_vertically_centered_left_text(
+            draw,
+            pad + 12,
+            ry + 5,
+            ry + 22,
+            _studio_truncate_text(draw, title, f_row_title, avail_w),
+            f_row_title,
+            _STUDIO_INK_PRIMARY,
         )
-        _draw_vertically_centered_left_text(
-            draw, pad + 12, ry + 22, ry + 38, truncate_text(draw, desc, f_row_sub, avail_w), f_row_sub, _STUDIO_INK_MUTED
+        _studio_draw_vertically_centered_left_text(
+            draw,
+            pad + 12,
+            ry + 22,
+            ry + 38,
+            _studio_truncate_text(draw, desc, f_row_sub, avail_w),
+            f_row_sub,
+            _STUDIO_INK_MUTED,
         )
         controls.append({"id": cid, "box": (pad, ry, w - pad, ry + row_h)})
         ry += row_h + row_gap
@@ -442,7 +651,7 @@ def render_studio_window_image(
             bd = fg
         box = (float(bx0), float(by0), float(bx1), float(by0 + btn_h))
         draw.rounded_rectangle(box, radius=7, fill=bg, outline=bd, width=1)
-        ink_box = draw_centered_text(draw, box, label, f_btn, fg)
+        ink_box = _studio_draw_centered_text(draw, box, label, f_btn, fg)
         pills.append({"id": cid, "text": label, "box": box, "ink_box": ink_box})
         controls.append({"id": cid, "box": (bx0, by0, bx1, by0 + btn_h)})
 
@@ -480,18 +689,8 @@ def _signal_named_event(event_name: str) -> bool:
         k32.CloseHandle(ev)
 
 
-def _create_hicon_from_pil(img: Image.Image) -> int:
-    """Convert a 32x32 RGBA PIL image into a native Win32 HICON via CreateIconIndirect."""
-    import win32gui  # type: ignore[import-untyped]
-
-    icon_im = img.convert("RGBA").resize((32, 32), _RESAMPLE_LANCZOS)
-    w, h = icon_im.size
-    arr = np.asarray(icon_im, dtype=np.uint8)
-    bgra = np.empty((h, w, 4), dtype=np.uint8)
-    bgra[:, :, 0] = arr[:, :, 2]
-    bgra[:, :, 1] = arr[:, :, 1]
-    bgra[:, :, 2] = arr[:, :, 0]
-    bgra[:, :, 3] = arr[:, :, 3]
+def _hicon_from_bgra_bytes(raw_bgra: bytes, w: int = 32, h: int = 32) -> int:
+    """Create a 32-bit ARGB Win32 HICON directly from BGRA bytes via pure 64-bit `ctypes`."""
 
     class _BITMAPV5HEADER(ctypes.Structure):
         _fields_ = [
@@ -536,6 +735,8 @@ def _create_hicon_from_pil(img: Image.Image) -> int:
     user32.GetDC.restype = wintypes.HDC
     user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     user32.ReleaseDC.restype = ctypes.c_int
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
     gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     gdi32.DeleteObject.restype = wintypes.BOOL
     gdi32.CreateDIBSection.argtypes = [
@@ -561,21 +762,20 @@ def _create_hicon_from_pil(img: Image.Image) -> int:
     hdr.bV5AlphaMask = 0xFF000000
 
     bits = ctypes.c_void_p()
-    hdc = user32.GetDC(0)
+    hdc = user32.GetDC(None)
     try:
         hbmp_color = gdi32.CreateDIBSection(hdc, ctypes.byref(hdr), 0, ctypes.byref(bits), None, 0)
     finally:
-        user32.ReleaseDC(0, hdc)
+        user32.ReleaseDC(None, hdc)
     if not hbmp_color or not bits.value:
-        return int(win32gui.LoadIcon(0, 32512))
+        return int(user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR)) or 0)
 
-    raw = bgra.tobytes()
-    ctypes.memmove(bits.value, raw, len(raw))
+    ctypes.memmove(bits.value, raw_bgra, len(raw_bgra))
     hbmp_mask = gdi32.CreateBitmap(w, h, 1, 1, None)
     try:
         ii = _ICONINFO(True, 0, 0, hbmp_mask, hbmp_color)
         hicon = user32.CreateIconIndirect(ctypes.byref(ii))
-        return int(hicon) if hicon else int(win32gui.LoadIcon(0, 32512))
+        return int(hicon) if hicon else int(user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR)) or 0)
     finally:
         if hbmp_color:
             gdi32.DeleteObject(hbmp_color)
@@ -583,14 +783,97 @@ def _create_hicon_from_pil(img: Image.Image) -> int:
             gdi32.DeleteObject(hbmp_mask)
 
 
+def _create_tray_hicon_stdlib(state: str = "armed") -> int:
+    """Synthesize a crisp antialiased 32x32 tray HICON in pure Python stdlib (0 Pillow/NumPy imports)."""
+    if state == "paused":
+        bg = (18, 28, 38)       # BGR
+        ring = (90, 166, 242)
+        inner = (24, 42, 58)
+        core = (90, 166, 242)
+        dot = (86, 148, 210)
+    else:
+        bg = (23, 24, 22)
+        ring = (180, 214, 64)
+        inner = (49, 54, 32)
+        core = (244, 246, 245)
+        dot = (88, 194, 244)
+
+    size = 32
+    half = 15.5
+    box_half = 13.8
+    corner_r = 6.2
+    rim_t = 2.0
+    dia_r = 9.0
+    dot_r = 3.1
+
+    buf = bytearray(size * size * 4)
+    idx = 0
+    for py in range(size):
+        for px in range(size):
+            sb = sg = sr = sa = 0
+            for oy in (-0.25, 0.25):
+                dy = (py + oy) - half
+                ay = abs(dy)
+                for ox in (-0.25, 0.25):
+                    dx = (px + ox) - half
+                    ax = abs(dx)
+                    # Rounded-square SDF
+                    qx = ax - (box_half - corner_r)
+                    qy = ay - (box_half - corner_r)
+                    sdf_sq = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - corner_r
+                    if sdf_sq > 0.0:
+                        continue
+                    sa += 255
+                    if sdf_sq >= -rim_t:
+                        c = ring
+                    else:
+                        dist_c = math.hypot(dx, dy)
+                        l1 = ax + ay
+                        if dist_c <= dot_r:
+                            c = dot
+                        elif abs(l1 - dia_r) <= 1.25:
+                            c = core
+                        elif l1 < dia_r:
+                            c = inner
+                        elif (ax <= 0.95 and dia_r + 1.2 <= ay <= dia_r + 3.4) or (
+                            ay <= 0.95 and dia_r + 1.2 <= ax <= dia_r + 3.4
+                        ):
+                            c = ring
+                        else:
+                            c = bg
+                    sb += c[0]
+                    sg += c[1]
+                    sr += c[2]
+            if sa:
+                buf[idx] = sb >> 2
+                buf[idx + 1] = sg >> 2
+                buf[idx + 2] = sr >> 2
+                buf[idx + 3] = sa >> 2
+            idx += 4
+
+    return _hicon_from_bgra_bytes(bytes(buf), size, size)
+
+
+def _create_hicon_from_pil(img: Any) -> int:
+    """Convert a PIL image into a native 32x32 Win32 HICON via Pillow's C BGRA packer (zero NumPy)."""
+    from PIL import Image
+
+    resample_lanczos = getattr(Image, "Resampling", Image).LANCZOS
+    icon_im = img.convert("RGBA").resize((32, 32), resample_lanczos)
+    return _hicon_from_bgra_bytes(icon_im.tobytes("raw", "BGRA"), 32, 32)
+
+
 def run_self_test(*, out_path: Path | None = None) -> dict[str, Any]:
     """Run a fast headless verification of Studio rendering, HUD card/pill rendering, settings, and WinRT OCR."""
+    from deadlock.item_recommender import LiveHudState, LiveRecommendation, RecommendedItem
+    from deadlock.live_overlay import render_combat_mini_pill, render_live_hud_card
+    from deadlock.tab_vision import LocalOcrReader
+
     t0 = time.perf_counter()
     ocr = LocalOcrReader()
     ocr_ok = bool(ocr.available)
     ocr.close()
 
-    # Render Studio UI headlessly & verify optical centering
     studio_lay: dict[str, Any] = {}
     studio_img = render_studio_window_image(
         DesktopSettings(),
@@ -612,7 +895,6 @@ def run_self_test(*, out_path: Path | None = None) -> dict[str, Any]:
             abs(0.5 * (iy0 + iy1) - 0.5 * (by0 + by1)),
         )
 
-    # Render Compact 3-Pick Tactical Card & Combat Mini-Pill offline
     dummy_assets: dict[str, Any] = {
         "items_by_id": {},
         "heroes_by_id": {7: {"id": 7, "name": "Wraith"}},
@@ -683,6 +965,564 @@ def render_preview_pack(out_dir: Path) -> list[Path]:
     return saved
 
 
+# ---------------------------------------------------------------------------
+# On-Demand Subprocess Supervisor (0 MB ML/OCR/NumPy in RAM when Deadlock is closed!)
+# ---------------------------------------------------------------------------
+
+def _worker_base_cmd() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [str(Path(sys.executable).resolve())]
+    return [str(Path(sys.executable).resolve()), "-m", "deadlock.desktop_app"]
+
+
+def _default_spawn_worker(cmd: list[str]) -> subprocess.Popen[str]:
+    creation_flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        creationflags=creation_flags,
+    )
+
+
+class _HudWorkerSupervisor:
+    """Spawns `--hud-worker` ONLY when Deadlock opens and offloads it completely when Deadlock closes."""
+
+    def __init__(
+        self,
+        settings: DesktopSettings,
+        *,
+        is_game_open_fn: Callable[[], bool] | None = None,
+        spawn_fn: Callable[[list[str]], Any] | None = None,
+        poll_interval_s: float = 1.5,
+        close_grace_polls: int = 3,
+        app_data_dir: Path | None = None,
+        on_status_change: Callable[[], None] | None = None,
+    ) -> None:
+        self._is_game_open = is_game_open_fn if is_game_open_fn is not None else _is_deadlock_window_open_ctypes
+        self._spawn = spawn_fn if spawn_fn is not None else _default_spawn_worker
+        self._poll_interval_s = max(0.02, float(poll_interval_s))
+        self._close_grace_polls = max(1, int(close_grace_polls))
+        self._on_status_change = on_status_change
+
+        cached = _read_cached_patch_summary(app_data_dir)
+        self._lock = threading.Lock()
+        self._settings = DesktopSettings(**asdict(settings))
+        self._status: dict[str, Any] = {
+            "paused": bool(settings.paused),
+            "shop_guide_enabled": bool(settings.shop_guide),
+            "combat_pill_enabled": bool(settings.combat_pill),
+            "active_hero_name": None,
+            "in_deadlock_fg": False,
+            "cached_item_icons": int(cached["shop_item_count"]),
+            "cached_hero_icons": int(cached["playable_hero_count"]),
+            "playable_hero_count": int(cached["playable_hero_count"]),
+            "shop_item_count": int(cached["shop_item_count"]),
+            "ocr_available": True,
+            "patch_label": str(cached["patch_label"]),
+            "last_status_line": (
+                "Paused · Engine unloaded (0 MB ML)"
+                if settings.paused
+                else "Standby in tray · Engine unloaded until Deadlock opens"
+            ),
+            "sync_in_progress": False,
+        }
+        self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
+        self._proc: Any | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._pending_cmds: list[dict[str, Any]] = []
+        self._manual_hold_until: float = 0.0
+        self._closed_streak: int = 0
+        self._thread: threading.Thread | None = None
+        self._sync_thread: threading.Thread | None = None
+
+    @property
+    def is_worker_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._status)
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="deadlock-tray-supervisor", daemon=True)
+        self._thread.start()
+
+    def update_settings(self, settings: DesktopSettings) -> None:
+        with self._lock:
+            self._settings = DesktopSettings(**asdict(settings))
+            self._status["paused"] = bool(settings.paused)
+            self._status["shop_guide_enabled"] = bool(settings.shop_guide)
+            self._status["combat_pill_enabled"] = bool(settings.combat_pill)
+            if settings.paused:
+                self._manual_hold_until = 0.0
+                self._status["in_deadlock_fg"] = False
+                self._status["last_status_line"] = "Paused · Engine unloaded (0 MB ML)"
+            elif self._proc is None or self._proc.poll() is not None:
+                self._status["last_status_line"] = "Standby in tray · Engine unloaded until Deadlock opens"
+            cmd = {
+                "cmd": "settings",
+                "paused": bool(settings.paused),
+                "shop_guide": bool(settings.shop_guide),
+                "combat_pill": bool(settings.combat_pill),
+            }
+            if not settings.paused and self._proc is not None and self._proc.poll() is None:
+                self._send_locked(cmd)
+        self._wake_ev.set()
+
+    def request_picker(self) -> None:
+        with self._lock:
+            if self._settings.paused:
+                return
+            self._manual_hold_until = max(self._manual_hold_until, time.monotonic() + 60.0)
+            if self._proc is not None and self._proc.poll() is None:
+                self._send_locked({"cmd": "open_picker"})
+            else:
+                self._pending_cmds.append({"cmd": "open_picker"})
+        self._wake_ev.set()
+
+    def request_patch_sync(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                self._status["sync_in_progress"] = True
+                self._send_locked({"cmd": "refresh_patch"})
+                self._wake_ev.set()
+                return
+            if self._status.get("sync_in_progress"):
+                return
+            self._status["sync_in_progress"] = True
+            self._status["last_status_line"] = "Checking latest Deadlock patch..."
+        if self._on_status_change:
+            self._on_status_change()
+
+        def _oneshot() -> None:
+            try:
+                cmd = [*_worker_base_cmd(), "--sync-patch-once"]
+                proc = self._spawn(cmd)
+                out_text = ""
+                if proc.stdout is not None:
+                    out_text = proc.stdout.read() or ""
+                try:
+                    proc.wait(timeout=30.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                info: dict[str, Any] = {}
+                for line in reversed(out_text.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            info = json.loads(line)
+                            break
+                        except ValueError:
+                            pass
+                with self._lock:
+                    p_iso = str(info.get("patch_iso") or "").strip()
+                    if p_iso:
+                        self._status["patch_label"] = f"Patch {p_iso}"
+                    if int(info.get("shop_item_count") or 0) > 0:
+                        self._status["shop_item_count"] = int(info["shop_item_count"])
+                    if int(info.get("playable_hero_count") or 0) > 0:
+                        self._status["playable_hero_count"] = int(info["playable_hero_count"])
+                    refreshed = int(info.get("refreshed_icons") or 0)
+                    if p_iso:
+                        self._status["last_status_line"] = f"Synced {p_iso} ({refreshed} icons) · Standby"
+                    else:
+                        self._status["last_status_line"] = "Patch check complete · Engine unloaded"
+                    self._status["sync_in_progress"] = False
+            except Exception:
+                with self._lock:
+                    self._status["last_status_line"] = "Offline cache mode · Engine unloaded"
+                    self._status["sync_in_progress"] = False
+            finally:
+                trim_process_working_set()
+                if self._on_status_change:
+                    self._on_status_change()
+
+        self._sync_thread = threading.Thread(target=_oneshot, name="deadlock-patch-sync-once", daemon=True)
+        self._sync_thread.start()
+
+    def _send_locked(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def _start_worker(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            st_copy = DesktopSettings(**asdict(self._settings))
+            cmd = [
+                *_worker_base_cmd(),
+                "--hud-worker",
+                "--parent-pid",
+                str(os.getpid()),
+            ]
+            if not st_copy.shop_guide:
+                cmd.append("--no-shop-guide")
+            if not st_copy.combat_pill:
+                cmd.append("--no-combat-pill")
+            try:
+                proc = self._spawn(cmd)
+            except Exception:
+                return
+            self._proc = proc
+            self._closed_streak = 0
+            self._status["last_status_line"] = "Deadlock detected · Loading ML & WinRT OCR..."
+            self._send_locked(
+                {
+                    "cmd": "settings",
+                    "paused": bool(st_copy.paused),
+                    "shop_guide": bool(st_copy.shop_guide),
+                    "combat_pill": bool(st_copy.combat_pill),
+                }
+            )
+            pending = list(self._pending_cmds)
+            self._pending_cmds.clear()
+            for item in pending:
+                self._send_locked(item)
+
+        def _read_worker_stdout(p: Any) -> None:
+            stdout = getattr(p, "stdout", None)
+            if stdout is None:
+                return
+            try:
+                for raw_line in stdout:
+                    line = str(raw_line).strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, dict) or msg.get("type") != "status":
+                        continue
+                    with self._lock:
+                        for k in (
+                            "active_hero_name",
+                            "in_deadlock_fg",
+                            "cached_item_icons",
+                            "cached_hero_icons",
+                            "playable_hero_count",
+                            "shop_item_count",
+                            "ocr_available",
+                            "patch_label",
+                            "last_status_line",
+                            "sync_in_progress",
+                        ):
+                            if k in msg:
+                                self._status[k] = msg[k]
+                    if self._on_status_change:
+                        self._on_status_change()
+            except Exception:
+                pass
+
+        self._reader_thread = threading.Thread(
+            target=_read_worker_stdout,
+            args=(proc,),
+            name="deadlock-worker-stdout",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        if self._on_status_change:
+            self._on_status_change()
+
+    def _stop_worker(self, *, reason_line: str) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._closed_streak = 0
+            self._status["in_deadlock_fg"] = False
+            self._status["active_hero_name"] = None
+            self._status["sync_in_progress"] = False
+            self._status["last_status_line"] = reason_line
+        if proc is not None:
+            try:
+                if proc.poll() is None and proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        trim_process_working_set()
+        if self._on_status_change:
+            self._on_status_change()
+
+    def _loop(self) -> None:
+        while not self._stop_ev.is_set():
+            with self._lock:
+                paused = bool(self._settings.paused)
+                manual_hold = time.monotonic() < self._manual_hold_until
+                proc = self._proc
+            alive = proc is not None and proc.poll() is None
+
+            if paused:
+                if alive or proc is not None:
+                    self._stop_worker(reason_line="Paused · Engine unloaded (0 MB ML)")
+                # 0 wakeups/sec while paused — blocks in kernel until resumed or stopped
+                self._wake_ev.wait()
+                self._wake_ev.clear()
+                continue
+
+            game_open = False
+            try:
+                game_open = bool(self._is_game_open())
+            except Exception:
+                game_open = False
+
+            if game_open or manual_hold:
+                self._closed_streak = 0
+                if not alive:
+                    self._start_worker()
+            else:
+                if alive:
+                    self._closed_streak += 1
+                    if self._closed_streak >= self._close_grace_polls:
+                        self._stop_worker(reason_line="Standby in tray · Engine unloaded until Deadlock opens")
+                elif proc is not None:
+                    # Reap exited worker cleanly
+                    self._stop_worker(reason_line="Standby in tray · Engine unloaded until Deadlock opens")
+
+            self._wake_ev.wait(timeout=self._poll_interval_s)
+            self._wake_ev.clear()
+
+        self._stop_worker(reason_line="Stopped")
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        self._wake_ev.set()
+        if self._thread is not None:
+            self._thread.join(timeout=4.0)
+            self._thread = None
+        else:
+            self._stop_worker(reason_line="Stopped")
+
+
+def _run_hud_worker(*, parent_pid: int | None = None, shop_guide: bool = True, combat_pill: bool = True) -> int:
+    """In-game ML/OCR HUD engine subprocess (loaded ONLY while Deadlock is open, freed on exit)."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+    proto_out = sys.stdout
+    proto_in = sys.stdin
+    # Redirect run_live_hud console prints away from the JSON-lines IPC pipe
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    from deadlock.live_overlay import LiveHudController, run_live_hud
+
+    controller = LiveHudController(
+        paused=False,
+        shop_guide_enabled=bool(shop_guide),
+        combat_pill_enabled=bool(combat_pill),
+    )
+
+    proto_lock = threading.Lock()
+
+    def _emit_status(snap: dict[str, Any]) -> None:
+        if proto_out is None:
+            return
+        payload = {"type": "status", **snap}
+        with proto_lock:
+            try:
+                proto_out.write(json.dumps(payload) + "\n")
+                proto_out.flush()
+            except Exception:
+                pass
+
+    if parent_pid is not None and parent_pid > 0 and sys.platform == "win32":
+        def _watch_parent() -> None:
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            h = k32.OpenProcess(0x00100000, False, int(parent_pid))  # SYNCHRONIZE
+            if not h:
+                controller.stop_event.set()
+                controller.wake()
+                return
+            try:
+                k32.WaitForSingleObject(h, 0xFFFFFFFF)
+            finally:
+                k32.CloseHandle(h)
+                controller.stop_event.set()
+                controller.wake()
+
+        threading.Thread(target=_watch_parent, name="deadlock-parent-watch", daemon=True).start()
+
+    def _read_stdin_cmds() -> None:
+        if proto_in is None:
+            return
+        try:
+            for raw_line in proto_in:
+                line = str(raw_line).strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                cmd = str(msg.get("cmd") or "")
+                if cmd == "stop":
+                    controller.stop_event.set()
+                    controller.wake()
+                    return
+                if cmd == "settings":
+                    controller.update(
+                        paused=bool(msg.get("paused", controller.paused)),
+                        shop_guide_enabled=bool(msg.get("shop_guide", controller.shop_guide_enabled)),
+                        combat_pill_enabled=bool(msg.get("combat_pill", controller.combat_pill_enabled)),
+                    )
+                    controller.wake()
+                elif cmd == "open_picker":
+                    controller.request_picker_event.set()
+                    controller.wake()
+                elif cmd == "refresh_patch":
+                    controller.request_patch_sync_event.set()
+                    controller.wake()
+        except Exception:
+            pass
+        finally:
+            controller.stop_event.set()
+            controller.wake()
+
+    threading.Thread(target=_read_stdin_cmds, name="deadlock-worker-stdin", daemon=True).start()
+
+    def _emit_status_loop() -> None:
+        last_snap: dict[str, Any] | None = None
+        while not controller.stop_event.is_set():
+            snap = controller.snapshot()
+            if snap != last_snap:
+                last_snap = snap
+                _emit_status(snap)
+            controller.stop_event.wait(timeout=0.35)
+
+    threading.Thread(target=_emit_status_loop, name="deadlock-worker-status", daemon=True).start()
+
+    try:
+        run_live_hud(
+            shop_guide=bool(shop_guide),
+            combat_pill=bool(combat_pill),
+            controller=controller,
+        )
+    finally:
+        controller.stop_event.set()
+    return 0
+
+
+def _run_sync_patch_once() -> int:
+    """One-shot patch sync subprocess so HTTP/SSL/items.json memory exits immediately when done."""
+    from deadlock.api_client import DeadlockAPIClient
+
+    api = DeadlockAPIClient()
+    try:
+        info = api.sync_with_latest_patch(force_check=True, timeout_s=10.0)
+        print(json.dumps(info), flush=True)
+        return 0
+    finally:
+        api.close()
+
+
+def _run_worker_smoke_test() -> int:
+    """Verify spawning `--hud-worker`, receiving live status (WinRT OCR + assets), and clean stop."""
+    cmd = [*_worker_base_cmd(), "--hud-worker", "--parent-pid", str(os.getpid())]
+    proc = _default_spawn_worker(cmd)
+    got_status: dict[str, Any] | None = None
+    deadline = time.monotonic() + 15.0
+    try:
+        def _reader() -> None:
+            nonlocal got_status
+            if proc.stdout is None:
+                return
+            for line in proc.stdout:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "status" and int(msg.get("shop_item_count") or 0) > 0:
+                    got_status = msg
+                    return
+
+        rt = threading.Thread(target=_reader, daemon=True)
+        rt.start()
+        while got_status is None and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+
+        if proc.stdin is not None and proc.poll() is None:
+            try:
+                proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+        rc = proc.wait(timeout=6.0)
+        if got_status is None or rc != 0:
+            return 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "worker_exit": rc,
+                    "shop_item_count": got_status.get("shop_item_count"),
+                    "playable_hero_count": got_status.get("playable_hero_count"),
+                    "ocr_available": got_status.get("ocr_available"),
+                }
+            ),
+            flush=True,
+        )
+        return 0
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# Pure 64-bit `ctypes` Win32 Tray & Studio Host (0 `pywin32`, 0 `numpy`, lazy `PIL`)
+# ---------------------------------------------------------------------------
+
 def _run_desktop_gui(
     *,
     start_minimized: bool = False,
@@ -693,11 +1533,7 @@ def _run_desktop_gui(
         print("Deadlock Coach desktop tray app is supported on Windows 10/11 only.")
         return 1
 
-    import win32api  # type: ignore[import-untyped]
-    import win32con  # type: ignore[import-untyped]
-    import win32gui  # type: ignore[import-untyped]
-
-    enable_per_monitor_dpi_awareness()
+    _enable_dpi_awareness_stdlib()
 
     is_smoke = smoke_test_ms is not None
     ipc_suffix = f"_Smoke_{os.getpid()}" if is_smoke else ""
@@ -710,8 +1546,6 @@ def _run_desktop_gui(
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     k32.CreateEventW.restype = wintypes.HANDLE
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.WaitForMultipleObjects.argtypes = [
         wintypes.DWORD,
         ctypes.POINTER(wintypes.HANDLE),
@@ -725,6 +1559,8 @@ def _run_desktop_gui(
     k32.ResetEvent.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    k32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
     mutex = k32.CreateMutexW(None, False, mutex_name)
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
@@ -739,85 +1575,61 @@ def _run_desktop_gui(
 
     settings = load_settings()
     if not is_smoke and settings.start_with_windows:
-        # Self-heal startup path across upgrades/moves (OpenMic pattern)
         sync_windows_startup_registry(True)
 
-    controller = LiveHudController(
-        paused=settings.paused,
-        shop_guide_enabled=settings.shop_guide,
-        combat_pill_enabled=settings.combat_pill,
-    )
+    # Pure 64-bit Win32 ctypes types & declarations
+    LRESULT = ctypes.c_ssize_t
+    WPARAM = ctypes.c_size_t
+    LPARAM = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
 
-    hud_thread: threading.Thread | None = None
-    if not skip_hud_thread:
-        hud_thread = threading.Thread(
-            target=run_live_hud,
-            kwargs={
-                "shop_guide": settings.shop_guide,
-                "combat_pill": settings.combat_pill,
-                "controller": controller,
-            },
-            name="deadlock-hud-engine",
-            daemon=True,
-        )
-        hud_thread.start()
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HICON),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
 
-    WM_TRAY = win32con.WM_APP + 100
-    WM_IPC_WAKE = win32con.WM_APP + 101
-    TIMER_POLL = 1
-    TIMER_SMOKE = 2
-    TRAY_UID = 1
-    CMD_OPEN = 1001
-    CMD_TOGGLE_ARMED = 1002
-    CMD_TOGGLE_SHOP = 1003
-    CMD_TOGGLE_PILL = 1004
-    CMD_REFRESH_PATCH = 1005
-    CMD_SWITCH_HERO = 1006
-    CMD_TOGGLE_STARTUP = 1007
-    CMD_QUIT = 1008
+    class _PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", wintypes.HDC),
+            ("fErase", wintypes.BOOL),
+            ("rcPaint", wintypes.RECT),
+            ("fRestore", wintypes.BOOL),
+            ("fIncUpdate", wintypes.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
 
-    hicon_armed = _create_hicon_from_pil(build_app_icon_image(32, state="armed"))
-    hicon_paused = _create_hicon_from_pil(build_app_icon_image(32, state="paused"))
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    dwmapi = ctypes.windll.dwmapi
+    class _MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("message", wintypes.UINT),
+            ("wParam", WPARAM),
+            ("lParam", LPARAM),
+            ("time", wintypes.DWORD),
+            ("pt", wintypes.POINT),
+            ("lPrivate", wintypes.DWORD),
+        ]
 
-    user32.AdjustWindowRectEx.argtypes = [
-        ctypes.POINTER(wintypes.RECT),
-        wintypes.DWORD,
-        wintypes.BOOL,
-        wintypes.DWORD,
-    ]
-    user32.AdjustWindowRectEx.restype = wintypes.BOOL
-    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-    user32.GetSystemMetrics.restype = ctypes.c_int
-    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
-    user32.SetTimer.restype = ctypes.c_size_t
-    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
-    user32.KillTimer.restype = wintypes.BOOL
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.PostMessageW.restype = wintypes.BOOL
-    user32.DestroyIcon.argtypes = [wintypes.HICON]
-    user32.DestroyIcon.restype = wintypes.BOOL
-    dwmapi.DwmSetWindowAttribute.argtypes = [
-        wintypes.HWND,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-
-    state_ui: dict[str, Any] = {
-        "layout": {},
-        "hovered": None,
-        "dib_bytes": b"",
-        "dib_size": STUDIO_SIZE,
-        "last_sig": None,
-        "tray_added": False,
-        "tray_paused": settings.paused,
-        "quitting": False,
-        "paint_count": 0,
-    }
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+        ]
 
     class _BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
@@ -834,15 +1646,170 @@ def _run_desktop_gui(
             ("biClrImportant", wintypes.DWORD),
         ]
 
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    shell32 = ctypes.windll.shell32
+    dwmapi = ctypes.windll.dwmapi
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+    user32.InvalidateRect.restype = wintypes.BOOL
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    user32.BeginPaint.restype = wintypes.HDC
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    user32.EndPaint.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadCursorW.restype = wintypes.HICON
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wintypes.HWND, ctypes.POINTER(wintypes.RECT),
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(_MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.AdjustWindowRectEx.argtypes = [
+        ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+    ]
+    user32.AdjustWindowRectEx.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     gdi32.SetDIBitsToDevice.argtypes = [
         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD, wintypes.DWORD,
         ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT,
         ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
     ]
     gdi32.SetDIBitsToDevice.restype = ctypes.c_int
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+    # Win32 constants
+    WM_DESTROY = 0x0002
+    WM_PAINT = 0x000F
+    WM_CLOSE = 0x0010
+    WM_ERASEBKGND = 0x0014
+    WM_ENDSESSION = 0x0016
+    WM_CONTEXTMENU = 0x007B
+    WM_TIMER = 0x0113
+    WM_MOUSEMOVE = 0x0200
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_RBUTTONUP = 0x0205
+    WM_APP = 0x8000
+    WM_TRAY = WM_APP + 100
+    WM_IPC_WAKE = WM_APP + 101
+    WM_STATUS_UPDATE = WM_APP + 102
+
+    WS_OVERLAPPED = 0x00000000
+    WS_CAPTION = 0x00C00000
+    WS_SYSMENU = 0x00080000
+    WS_MINIMIZEBOX = 0x00020000
+    SW_HIDE = 0
+    SW_SHOW = 5
+    SW_SHOWNOACTIVATE = 4
+    SW_RESTORE = 9
+    IDC_ARROW = 32512
+
+    NIM_ADD = 0x00000000
+    NIM_MODIFY = 0x00000001
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+
+    MF_STRING = 0x00000000
+    MF_CHECKED = 0x00000008
+    MF_SEPARATOR = 0x00000800
+    TPM_RIGHTALIGN = 0x0008
+    TPM_BOTTOMALIGN = 0x0020
+    TPM_RETURNCMD = 0x0100
+
+    TIMER_POLL = 1
+    TIMER_SMOKE = 2
+    TIMER_TRIM = 3
+    TRAY_UID = 1
+    CMD_OPEN = 1001
+    CMD_TOGGLE_ARMED = 1002
+    CMD_TOGGLE_SHOP = 1003
+    CMD_TOGGLE_PILL = 1004
+    CMD_REFRESH_PATCH = 1005
+    CMD_SWITCH_HERO = 1006
+    CMD_TOGGLE_STARTUP = 1007
+    CMD_QUIT = 1008
 
     hwnd_box: list[int] = [0]
     timer_active: list[bool] = [False]
+
+    def _notify_ui_refresh() -> None:
+        hwnd = hwnd_box[0]
+        if hwnd and user32.IsWindowVisible(hwnd):
+            user32.PostMessageW(hwnd, WM_STATUS_UPDATE, 0, 0)
+
+    supervisor = _HudWorkerSupervisor(settings, on_status_change=_notify_ui_refresh)
+    if not skip_hud_thread:
+        supervisor.start()
+
+    # Pure-stdlib antialiased 32x32 tray icons (0 Pillow / 0 NumPy imported at boot!)
+    hicon_armed = _create_tray_hicon_stdlib("armed")
+    hicon_paused = _create_tray_hicon_stdlib("paused")
+
+    state_ui: dict[str, Any] = {
+        "layout": {},
+        "hovered": None,
+        "dib_bytes": b"",
+        "dib_size": STUDIO_SIZE,
+        "last_sig": None,
+        "tray_added": False,
+        "tray_paused": settings.paused,
+        "quitting": False,
+        "paint_count": 0,
+    }
 
     def _set_ui_timer(active: bool) -> None:
         hwnd = hwnd_box[0]
@@ -852,7 +1819,7 @@ def _run_desktop_gui(
         if want == timer_active[0]:
             return
         if want:
-            user32.SetTimer(hwnd, TIMER_POLL, 250, None)
+            user32.SetTimer(hwnd, TIMER_POLL, 500, None)
             timer_active[0] = True
         else:
             user32.KillTimer(hwnd, TIMER_POLL)
@@ -865,31 +1832,35 @@ def _run_desktop_gui(
         want_paused = bool(settings.paused)
         if state_ui["tray_added"] and not force and state_ui["tray_paused"] == want_paused:
             return
-        icon_h = hicon_paused if want_paused else hicon_armed
-        tip = "Deadlock Coach — Paused" if want_paused else "Deadlock Coach — Armed (Hold TAB or open Shop)"
-        flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
-        nid = (hwnd, TRAY_UID, flags, WM_TRAY, icon_h, tip)
-        try:
-            if not state_ui["tray_added"]:
-                win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
-                state_ui["tray_added"] = True
-            else:
-                win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = TRAY_UID
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = hicon_paused if want_paused else hicon_armed
+        nid.szTip = (
+            "Deadlock Coach — Paused"
+            if want_paused
+            else "Deadlock Coach — Armed (Hold TAB or open Shop)"
+        )
+        msg_cmd = NIM_MODIFY if state_ui["tray_added"] else NIM_ADD
+        if shell32.Shell_NotifyIconW(msg_cmd, ctypes.byref(nid)):
+            state_ui["tray_added"] = True
             state_ui["tray_paused"] = want_paused
-        except Exception:
-            pass
 
     def _remove_tray() -> None:
         hwnd = hwnd_box[0]
         if hwnd and state_ui["tray_added"]:
-            try:
-                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, TRAY_UID))
-            except Exception:
-                pass
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = TRAY_UID
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
             state_ui["tray_added"] = False
 
     def _render_ui(force: bool = False) -> None:
-        snap = controller.snapshot()
+        snap = supervisor.snapshot()
         sig = (
             asdict(settings),
             snap["active_hero_name"],
@@ -906,27 +1877,21 @@ def _run_desktop_gui(
         state_ui["last_sig"] = sig
         lay: dict[str, Any] = {}
         im = render_studio_window_image(settings, snap, hovered_control=state_ui["hovered"], out_layout=lay)
-        arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
-        bgra = np.empty_like(arr)
-        bgra[:, :, 0] = arr[:, :, 2]
-        bgra[:, :, 1] = arr[:, :, 1]
-        bgra[:, :, 2] = arr[:, :, 0]
-        bgra[:, :, 3] = 255
-        state_ui["dib_bytes"] = bgra.tobytes()
+        # Zero-NumPy RGBA -> BGRA pack inside Pillow's C core
+        state_ui["dib_bytes"] = im.convert("RGBA").tobytes("raw", "BGRA")
         state_ui["dib_size"] = im.size
         state_ui["layout"] = lay
         hwnd = hwnd_box[0]
-        if hwnd and win32gui.IsWindowVisible(hwnd):
-            win32gui.InvalidateRect(hwnd, None, False)
+        if hwnd and user32.IsWindowVisible(hwnd):
+            user32.InvalidateRect(hwnd, None, False)
 
     def _apply_settings() -> None:
-        controller.paused = bool(settings.paused)
-        controller.shop_guide_enabled = bool(settings.shop_guide)
-        controller.combat_pill_enabled = bool(settings.combat_pill)
-        controller.wake()
+        supervisor.update_settings(settings)
         save_settings(settings)
         _update_tray(force=True)
-        _render_ui(force=True)
+        hwnd = hwnd_box[0]
+        if hwnd and user32.IsWindowVisible(hwnd):
+            _render_ui(force=True)
 
     def _show_window() -> None:
         hwnd = hwnd_box[0]
@@ -935,37 +1900,34 @@ def _run_desktop_gui(
         _render_ui(force=True)
         _set_ui_timer(True)
         if is_smoke:
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            user32.UpdateWindow(hwnd)
             return
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.UpdateWindow(hwnd)
+        user32.SetForegroundWindow(hwnd)
 
     def _hide_window() -> None:
         hwnd = hwnd_box[0]
         if not hwnd:
             return
         _set_ui_timer(False)
-        win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+        user32.ShowWindow(hwnd, SW_HIDE)
+        state_ui["dib_bytes"] = b""
+        state_ui["last_sig"] = None
+        trim_process_working_set()
 
     def _quit_app() -> None:
         if state_ui["quitting"]:
             return
         state_ui["quitting"] = True
         _set_ui_timer(False)
-        controller.stop_event.set()
-        controller.wake()
         if local_stop_ev:
             k32.SetEvent(local_stop_ev)
         _remove_tray()
         hwnd = hwnd_box[0]
         if hwnd:
-            try:
-                win32gui.DestroyWindow(hwnd)
-            except Exception:
-                pass
+            user32.DestroyWindow(hwnd)
 
     def _handle_action(cid: str) -> None:
         if cid == "toggle_armed":
@@ -985,65 +1947,67 @@ def _run_desktop_gui(
             settings.close_to_tray = not settings.close_to_tray
             _apply_settings()
         elif cid == "refresh_patch":
-            controller.request_patch_sync_event.set()
-            controller.wake()
-            _render_ui(force=True)
+            supervisor.request_patch_sync()
+            hwnd = hwnd_box[0]
+            if hwnd and user32.IsWindowVisible(hwnd):
+                _render_ui(force=True)
         elif cid == "switch_hero":
-            controller.request_picker_event.set()
-            controller.wake()
+            supervisor.request_picker()
         elif cid == "hide_tray":
             _hide_window()
         elif cid == "quit_app":
             _quit_app()
 
     def _show_tray_menu(hwnd: int) -> None:
-        menu = win32gui.CreatePopupMenu()
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
         try:
-            win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_OPEN, "Open Deadlock Coach")
-            win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-            win32gui.AppendMenu(
+            user32.AppendMenuW(menu, MF_STRING, CMD_OPEN, "Open Deadlock Coach")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(
                 menu,
-                win32con.MF_STRING | (win32con.MF_CHECKED if not settings.paused else 0),
+                MF_STRING | (MF_CHECKED if not settings.paused else 0),
                 CMD_TOGGLE_ARMED,
                 "Live Tactical Overlay (Armed)",
             )
-            win32gui.AppendMenu(
+            user32.AppendMenuW(
                 menu,
-                win32con.MF_STRING | (win32con.MF_CHECKED if settings.shop_guide else 0),
+                MF_STRING | (MF_CHECKED if settings.shop_guide else 0),
                 CMD_TOGGLE_SHOP,
                 "In-Shop Visual Highlighter",
             )
-            win32gui.AppendMenu(
+            user32.AppendMenuW(
                 menu,
-                win32con.MF_STRING | (win32con.MF_CHECKED if settings.combat_pill else 0),
+                MF_STRING | (MF_CHECKED if settings.combat_pill else 0),
                 CMD_TOGGLE_PILL,
                 "Top-Left Combat Mini-Pill",
             )
-            win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-            win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_SWITCH_HERO, "Switch Hero Picker")
-            win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_REFRESH_PATCH, "Refresh Patch Data Now")
-            win32gui.AppendMenu(
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, CMD_SWITCH_HERO, "Switch Hero Picker")
+            user32.AppendMenuW(menu, MF_STRING, CMD_REFRESH_PATCH, "Refresh Patch Data Now")
+            user32.AppendMenuW(
                 menu,
-                win32con.MF_STRING | (win32con.MF_CHECKED if settings.start_with_windows else 0),
+                MF_STRING | (MF_CHECKED if settings.start_with_windows else 0),
                 CMD_TOGGLE_STARTUP,
                 "Start Minimized with Windows",
             )
-            win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-            win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_QUIT, "Quit Deadlock Coach")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, "Quit Deadlock Coach")
 
-            px, py = win32gui.GetCursorPos()
-            try:
-                win32gui.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
-            cmd = win32gui.TrackPopupMenu(
-                menu,
-                win32con.TPM_RIGHTALIGN | win32con.TPM_BOTTOMALIGN | win32con.TPM_RETURNCMD,
-                px,
-                py,
-                0,
-                hwnd,
-                None,
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)
+            cmd = int(
+                user32.TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    None,
+                )
             )
             if cmd == CMD_OPEN:
                 _show_window()
@@ -1062,121 +2026,121 @@ def _run_desktop_gui(
             elif cmd == CMD_QUIT:
                 _quit_app()
         finally:
-            win32gui.DestroyMenu(menu)
+            user32.DestroyMenu(menu)
 
-    def _on_paint(hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
-        hdc, ps = win32gui.BeginPaint(hwnd)
+    def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         try:
-            state_ui["paint_count"] += 1
-            buf = state_ui["dib_bytes"]
-            w_d, h_d = state_ui["dib_size"]
-            if buf:
-                bih = _BITMAPINFOHEADER()
-                bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-                bih.biWidth = w_d
-                bih.biHeight = -h_d
-                bih.biPlanes = 1
-                bih.biBitCount = 32
-                bih.biCompression = 0  # BI_RGB
-                gdi32.SetDIBitsToDevice(
-                    hdc, 0, 0, w_d, h_d, 0, 0, 0, h_d, buf, ctypes.byref(bih), 0
-                )
-        finally:
-            win32gui.EndPaint(hwnd, ps)
-        return 0
+            if msg == WM_PAINT:
+                ps = _PAINTSTRUCT()
+                hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+                try:
+                    state_ui["paint_count"] += 1
+                    buf = state_ui["dib_bytes"]
+                    w_d, h_d = state_ui["dib_size"]
+                    if buf and hdc:
+                        bih = _BITMAPINFOHEADER()
+                        bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                        bih.biWidth = w_d
+                        bih.biHeight = -h_d
+                        bih.biPlanes = 1
+                        bih.biBitCount = 32
+                        bih.biCompression = 0  # BI_RGB
+                        gdi32.SetDIBitsToDevice(
+                            hdc, 0, 0, w_d, h_d, 0, 0, 0, h_d, buf, ctypes.byref(bih), 0
+                        )
+                finally:
+                    user32.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            if msg == WM_ERASEBKGND:
+                return 1
+            if msg == WM_MOUSEMOVE:
+                u_lp = int(lparam) & 0xFFFFFFFF
+                lx = ctypes.c_short(u_lp & 0xFFFF).value
+                ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
+                hov = hit_test_studio_control(state_ui["layout"], lx, ly)
+                if hov != state_ui["hovered"]:
+                    state_ui["hovered"] = hov
+                    _render_ui(force=True)
+                return 0
+            if msg == WM_LBUTTONUP:
+                u_lp = int(lparam) & 0xFFFFFFFF
+                lx = ctypes.c_short(u_lp & 0xFFFF).value
+                ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
+                cid = hit_test_studio_control(state_ui["layout"], lx, ly)
+                if cid is not None:
+                    _handle_action(cid)
+                return 0
+            if msg == WM_TRAY:
+                ev = int(lparam) & 0xFFFF
+                if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    _show_window()
+                elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    _show_tray_menu(hwnd)
+                return 0
+            if msg == WM_IPC_WAKE:
+                if wparam == 1:
+                    _quit_app()
+                elif wparam == 0:
+                    _show_window()
+                return 0
+            if msg == WM_STATUS_UPDATE:
+                if user32.IsWindowVisible(hwnd):
+                    _render_ui(force=False)
+                return 0
+            if msg == WM_TIMER:
+                if wparam == TIMER_POLL:
+                    if user32.IsWindowVisible(hwnd):
+                        _render_ui(force=False)
+                    else:
+                        _set_ui_timer(False)
+                    return 0
+                if wparam == TIMER_TRIM:
+                    user32.KillTimer(hwnd, TIMER_TRIM)
+                    if not user32.IsWindowVisible(hwnd):
+                        trim_process_working_set()
+                    return 0
+                if wparam == TIMER_SMOKE:
+                    user32.KillTimer(hwnd, TIMER_SMOKE)
+                    _wnd_proc(hwnd, WM_MOUSEMOVE, 0, (180 << 16) | 200)
+                    _hide_window()
+                    _show_window()
+                    _quit_app()
+                    return 0
+                return 0
+            if msg == WM_CLOSE:
+                if settings.close_to_tray and not state_ui["quitting"]:
+                    _hide_window()
+                    return 0
+                _quit_app()
+                return 0
+            if msg == WM_ENDSESSION:
+                _quit_app()
+                return 0
+            if msg == WM_DESTROY:
+                _remove_tray()
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
 
-    def _on_erasebkgnd(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
-        return 1
-
-    def _on_mousemove(_hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
-        u_lp = int(lparam) & 0xFFFFFFFF
-        lx = ctypes.c_short(u_lp & 0xFFFF).value
-        ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
-        hov = hit_test_studio_control(state_ui["layout"], lx, ly)
-        if hov != state_ui["hovered"]:
-            state_ui["hovered"] = hov
-            _render_ui(force=True)
-        return 0
-
-    def _on_lbuttonup(_hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
-        u_lp = int(lparam) & 0xFFFFFFFF
-        lx = ctypes.c_short(u_lp & 0xFFFF).value
-        ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
-        cid = hit_test_studio_control(state_ui["layout"], lx, ly)
-        if cid is not None:
-            _handle_action(cid)
-        return 0
-
-    def _on_tray(hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
-        if lparam in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
-            _show_window()
-        elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
-            _show_tray_menu(hwnd)
-        return 0
-
-    def _on_ipc_wake(_hwnd: int, _msg: int, wparam: int, _lparam: int) -> int:
-        if wparam == 1:
-            _quit_app()
-        elif wparam == 0:
-            _show_window()
-        return 0
-
-    def _on_timer(hwnd: int, _msg: int, wparam: int, _lparam: int) -> int:
-        if wparam == TIMER_POLL:
-            if win32gui.IsWindowVisible(hwnd):
-                _render_ui(force=False)
-            else:
-                _set_ui_timer(False)
-            return 0
-        if wparam == TIMER_SMOKE:
-            user32.KillTimer(hwnd, TIMER_SMOKE)
-            # Exercise hover hit-test, minimize-to-tray, restore (no-activate), and clean quit
-            _on_mousemove(hwnd, win32con.WM_MOUSEMOVE, 0, (180 << 16) | 200)
-            _hide_window()
-            _show_window()
-            _quit_app()
-            return 0
-        return 0
-
-    def _on_close(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
-        if settings.close_to_tray and not state_ui["quitting"]:
-            _hide_window()
-            return 0
-        _quit_app()
-        return 0
-
-    def _on_endsession(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
-        _quit_app()
-        return 0
-
-    def _on_destroy(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
-        _remove_tray()
-        win32gui.PostQuitMessage(0)
-        return 0
-
-    hinst = win32api.GetModuleHandle(None)
+    wnd_proc_ref = WNDPROC(_wnd_proc)
+    hinst = k32.GetModuleHandleW(None)
     cls_name = f"DeadlockCoachStudioWindow_{os.getpid()}_{id(state_ui)}"
-    wc = win32gui.WNDCLASS()
-    # Native pywin32 message-map dict lets C DefWindowProcW handle all other messages without 64-bit lparam OverflowError
-    wc.lpfnWndProc = {
-        win32con.WM_PAINT: _on_paint,
-        win32con.WM_ERASEBKGND: _on_erasebkgnd,
-        win32con.WM_MOUSEMOVE: _on_mousemove,
-        win32con.WM_LBUTTONUP: _on_lbuttonup,
-        WM_TRAY: _on_tray,
-        WM_IPC_WAKE: _on_ipc_wake,
-        win32con.WM_TIMER: _on_timer,
-        win32con.WM_CLOSE: _on_close,
-        win32con.WM_ENDSESSION: _on_endsession,
-        win32con.WM_DESTROY: _on_destroy,
-    }
-    wc.hInstance = hinst
-    wc.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
-    wc.hIcon = hicon_armed
-    wc.lpszClassName = cls_name
-    cls_atom = win32gui.RegisterClass(wc)
 
-    style = win32con.WS_OVERLAPPED | win32con.WS_CAPTION | win32con.WS_SYSMENU | win32con.WS_MINIMIZEBOX
+    wc = _WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+    wc.lpfnWndProc = wnd_proc_ref
+    wc.hInstance = hinst
+    wc.hIcon = hicon_armed
+    wc.hIconSm = hicon_armed
+    wc.hCursor = user32.LoadCursorW(None, ctypes.cast(IDC_ARROW, wintypes.LPCWSTR))
+    wc.lpszClassName = cls_name
+    cls_atom = user32.RegisterClassExW(ctypes.byref(wc))
+    if not cls_atom:
+        raise RuntimeError(f"RegisterClassExW failed for {cls_name}")
+
+    style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
     rc_win = wintypes.RECT(0, 0, STUDIO_SIZE[0], STUDIO_SIZE[1])
     if user32.AdjustWindowRectEx(ctypes.byref(rc_win), style, False, 0):
         win_w = int(rc_win.right - rc_win.left)
@@ -1189,21 +2153,24 @@ def _run_desktop_gui(
     wx = max(0, (scr_w - win_w) // 2)
     wy = max(0, (scr_h - win_h) // 2)
 
-    hwnd = win32gui.CreateWindowEx(
+    hwnd = user32.CreateWindowExW(
         0,
-        cls_atom,
+        cls_name,
         f"{APP_NAME} {APP_VERSION}",
         style,
         wx,
         wy,
         win_w,
         win_h,
-        0,
-        0,
+        None,
+        None,
         hinst,
         None,
     )
-    hwnd_box[0] = hwnd
+    if not hwnd:
+        user32.UnregisterClassW(cls_name, hinst)
+        raise RuntimeError("CreateWindowExW failed for Studio window")
+    hwnd_box[0] = int(hwnd)
 
     # Apply Windows 11 dark titlebar & rounded corners (exact OpenMic polish)
     dark = ctypes.c_int(1)
@@ -1212,10 +2179,9 @@ def _run_desktop_gui(
     corner_round = ctypes.c_uint(2)
     dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner_round), ctypes.sizeof(corner_round))
 
-    _render_ui(force=True)
     _update_tray(force=True)
 
-    # Zero-CPU kernel waiter for single-instance IPC (--show / --quit) so tray idling uses 0 timers & 0 wakeups/sec
+    # Zero-CPU kernel waiter for single-instance IPC (--show / --quit)
     def _ipc_wait_worker() -> None:
         handles = (wintypes.HANDLE * 3)(show_ev, quit_ev, local_stop_ev)
         INFINITE = 0xFFFFFFFF
@@ -1230,39 +2196,41 @@ def _run_desktop_gui(
                 if hwnd_box[0]:
                     user32.PostMessageW(hwnd_box[0], WM_IPC_WAKE, 1, 0)
                 break
-            else:  # local_stop_ev or error
+            else:
                 break
 
     ipc_thread = threading.Thread(target=_ipc_wait_worker, name="deadlock-ipc-wait", daemon=True)
     ipc_thread.start()
 
     if not start_minimized:
+        _render_ui(force=True)
         _set_ui_timer(True)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE if is_smoke else win32con.SW_SHOW)
-        win32gui.UpdateWindow(hwnd)
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE if is_smoke else SW_SHOW)
+        user32.UpdateWindow(hwnd)
+    else:
+        # Trim startup working set once tray initialization settles (0 Pillow / 0 NumPy loaded!)
+        user32.SetTimer(hwnd, TIMER_TRIM, 800, None)
+
     if is_smoke:
         user32.SetTimer(hwnd, TIMER_SMOKE, max(50, int(smoke_test_ms)), None)
 
+    msg = _MSG()
     try:
-        win32gui.PumpMessages()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
     finally:
-        controller.stop_event.set()
-        controller.wake()
         if local_stop_ev:
             k32.SetEvent(local_stop_ev)
         _remove_tray()
-        if hud_thread is not None:
-            hud_thread.join(timeout=2.5)
+        # Ensure child --hud-worker exits and unlocks files BEFORE releasing the instance mutex
+        supervisor.stop()
         ipc_thread.join(timeout=1.0)
-        try:
-            win32gui.UnregisterClass(cls_atom, hinst)
-        except Exception:
-            pass
-        try:
+        user32.UnregisterClassW(cls_name, hinst)
+        if hicon_armed:
             user32.DestroyIcon(hicon_armed)
+        if hicon_paused:
             user32.DestroyIcon(hicon_paused)
-        except Exception:
-            pass
         if show_ev:
             k32.CloseHandle(show_ev)
         if quit_ev:
@@ -1271,18 +2239,13 @@ def _run_desktop_gui(
             k32.CloseHandle(local_stop_ev)
         if mutex:
             k32.CloseHandle(mutex)
-    if is_smoke and not start_minimized and state_ui["paint_count"] < 1:
+
+    if is_smoke and not start_minimized and (state_ui["paint_count"] < 1):
         return 1
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Guard GUI-subsystem (`--windowed`) PyInstaller launches where sys.stdout/stderr are None!
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
     parser = argparse.ArgumentParser(prog="DeadlockCoach", description="Deadlock Coach Desktop Tray App")
     parser.add_argument("--minimized", "--tray", action="store_true", help="Start minimized in the Windows system tray.")
     parser.add_argument("--quit", "--exit", dest="quit_running", action="store_true", help="Gracefully stop a running instance.")
@@ -1294,8 +2257,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Launch real Win32 Studio window + tray icon without stealing focus, paint, hide/show, and quit.",
     )
+    parser.add_argument(
+        "--worker-smoke-test",
+        action="store_true",
+        help="Spawn on-demand --hud-worker, verify WinRT OCR + catalog init, and cleanly unload.",
+    )
+    parser.add_argument("--hud-worker", action="store_true", help="Internal: run live ML/OCR HUD engine subprocess.")
+    parser.add_argument("--parent-pid", type=int, default=None, help="Internal: parent Tray Host PID to monitor.")
+    parser.add_argument("--no-shop-guide", action="store_true", help="Internal: start HUD worker with shop guide off.")
+    parser.add_argument("--no-combat-pill", action="store_true", help="Internal: start HUD worker with combat pill off.")
+    parser.add_argument("--sync-patch-once", action="store_true", help="Internal: sync current patch once and exit.")
     parser.add_argument("--render-preview", type=Path, default=None, help="Export headless Studio & icon PNGs and exit.")
     args = parser.parse_args(argv)
+
+    if args.hud_worker:
+        return _run_hud_worker(
+            parent_pid=args.parent_pid,
+            shop_guide=(not args.no_shop_guide),
+            combat_pill=(not args.no_combat_pill),
+        )
+    if args.sync_patch_once:
+        return _run_sync_patch_once()
+
+    # Guard GUI-subsystem (`--windowed`) PyInstaller launches where sys.stdout/stderr are None
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
     if args.version:
         print(f"{APP_NAME} {APP_VERSION}")
@@ -1308,7 +2296,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.gui_smoke_test:
-        return _run_desktop_gui(start_minimized=False, smoke_test_ms=220)
+        return _run_desktop_gui(start_minimized=False, smoke_test_ms=220, skip_hud_thread=True)
+    if args.worker_smoke_test:
+        return _run_worker_smoke_test()
     if args.render_preview is not None:
         saved = render_preview_pack(args.render_preview)
         for p in saved:

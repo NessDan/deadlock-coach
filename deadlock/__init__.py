@@ -1,13 +1,19 @@
 """Deadlock match forensics and coaching toolkit."""
 
-from deadlock.api_client import (
-    DEFAULT_RANKS_BY_TIER,
-    DeadlockAPIClient,
-    DeadlockAPIError,
-    DeadlockRateLimitError,
-    DemoQueryError,
-    format_rank_badge,
-)
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from deadlock.api_client import (
+        DEFAULT_RANKS_BY_TIER,
+        DeadlockAPIClient,
+        DeadlockAPIError,
+        DeadlockRateLimitError,
+        DemoQueryError,
+        format_rank_badge,
+    )
+
 from deadlock.contracts import (
     DEFAULT_ACCOUNT_ID,
     DEMO_TICK_RATE,
@@ -28,6 +34,26 @@ from deadlock.contracts import (
     minimap_uv,
     world_from_cell,
 )
+
+_LAZY_API_EXPORTS: frozenset[str] = frozenset({
+    "DEFAULT_RANKS_BY_TIER",
+    "DeadlockAPIClient",
+    "DeadlockAPIError",
+    "DeadlockRateLimitError",
+    "DemoQueryError",
+    "format_rank_badge",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily import `deadlock.api_client` (and `requests`) only when actually requested."""
+    if name in _LAZY_API_EXPORTS:
+        from deadlock import api_client
+
+        val = getattr(api_client, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "DEFAULT_ACCOUNT_ID",

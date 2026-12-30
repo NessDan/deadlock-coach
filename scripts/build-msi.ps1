@@ -2,7 +2,7 @@
 param(
     [Parameter()]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.0.2",
 
     [Parameter()]
     [switch]$RebuildExe,
@@ -17,10 +17,11 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $BuildDir = Join-Path $RepoRoot "build"
 $ReleaseDir = Join-Path $BuildDir "Release"
+$AppDir = Join-Path $ReleaseDir "DeadlockCoach"
 $DistDir = Join-Path $RepoRoot "dist"
 $VenvDir = Join-Path $RepoRoot ".venv-build"
 
-$ExePath = Join-Path $ReleaseDir "DeadlockCoach.exe"
+$ExePath = Join-Path $AppDir "DeadlockCoach.exe"
 $CaDllPath = Join-Path $ReleaseDir "deadlock_coach_msi_ca.dll"
 $BuilderPath = Join-Path $ReleaseDir "deadlock_make_msi.exe"
 $LicensePath = Join-Path $RepoRoot "LICENSE"
@@ -43,9 +44,10 @@ if (-not (Test-Path -LiteralPath $IconPath)) {
     }
 }
 
-# 2. Freeze standalone DeadlockCoach.exe via isolated .venv-build PyInstaller
+# 2. Freeze standalone --onedir DeadlockCoach app via isolated .venv-build PyInstaller
+#    (--onedir eliminates the duplicate parent unpacker process & %TEMP% extraction for instant boot & ultra-low tray RAM)
 if ($RebuildExe -or (-not (Test-Path -LiteralPath $ExePath))) {
-    Write-Host "[2/4] Freezing standalone DeadlockCoach.exe with PyInstaller..."
+    Write-Host "[2/4] Freezing --onedir DeadlockCoach app with PyInstaller..."
     $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
     $PyiExe = Join-Path $VenvDir "Scripts\pyinstaller.exe"
     if (-not (Test-Path -LiteralPath $VenvPy)) {
@@ -57,12 +59,22 @@ if ($RebuildExe -or (-not (Test-Path -LiteralPath $ExePath))) {
         if ($LASTEXITCODE -ne 0) { throw "Failed installing PyInstaller into $VenvDir" }
     }
 
+    if (Test-Path -LiteralPath $AppDir) {
+        Remove-Item -LiteralPath $AppDir -Recurse -Force
+    }
+    # Clean legacy --onefile DeadlockCoach.exe if present in ReleaseDir
+    $LegacyOnefileExe = Join-Path $ReleaseDir "DeadlockCoach.exe"
+    if (Test-Path -LiteralPath $LegacyOnefileExe) {
+        Remove-Item -LiteralPath $LegacyOnefileExe -Force
+    }
+
     Push-Location $RepoRoot
     try {
         & $PyiExe `
             --noconfirm `
             --clean `
-            --onefile `
+            --onedir `
+            --contents-directory _internal `
             --windowed `
             --name DeadlockCoach `
             --icon $IconPath `
@@ -72,6 +84,12 @@ if ($RebuildExe -or (-not (Test-Path -LiteralPath $ExePath))) {
             --collect-all winocr `
             --collect-submodules winrt `
             --collect-binaries winrt `
+            --hidden-import deadlock.live_overlay `
+            --hidden-import deadlock.tab_vision `
+            --hidden-import deadlock.item_recommender `
+            --hidden-import deadlock.api_client `
+            --hidden-import deadlock.contact_sheets `
+            --hidden-import deadlock.steam_local `
             --exclude-module duckdb `
             --exclude-module tkinter `
             --exclude-module unittest `
@@ -106,10 +124,17 @@ if (-not $SkipSelfTest) {
         throw "Frozen DeadlockCoach.exe --gui-smoke-test exited with code $($guiProc.ExitCode)"
     }
     Write-Host "  Live Win32 GUI + tray smoke test passed (exit 0)."
+
+    Write-Host "[2d/4] Verifying frozen DeadlockCoach.exe --worker-smoke-test (on-demand ML/OCR engine load & offload)..."
+    $wkProc = Start-Process -FilePath $ExePath -ArgumentList @("--worker-smoke-test") -Wait -PassThru -NoNewWindow
+    if ($wkProc.ExitCode -ne 0) {
+        throw "Frozen DeadlockCoach.exe --worker-smoke-test exited with code $($wkProc.ExitCode)"
+    }
+    Write-Host "  On-demand --hud-worker smoke test passed (exit 0)."
 }
 
-# 3. Compile native C++20 MSI CustomAction DLL & zero-WiX MSI Builder via VS 2022 cl.exe
-Write-Host "[3/4] Compiling native Win32 MSI builder and CustomAction DLL..."
+# 3. Compile native C++20 MSI CustomAction DLL & zero-WiX multi-file MSI Builder via VS 2022 cl.exe
+Write-Host "[3/4] Compiling native Win32 multi-file MSI builder and CustomAction DLL..."
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 $vsRoot = if (Test-Path -LiteralPath $vswhere) { (& $vswhere -latest -property installationPath | Select-Object -First 1) } else { $null }
 if (-not $vsRoot) {
@@ -152,7 +177,7 @@ foreach ($f in @($ExePath, $CaDllPath, $BuilderPath, $LicensePath, $ReadmePath, 
 & $BuilderPath `
     --out $MsiPath `
     --version $Version `
-    --exe $ExePath `
+    --app-dir $AppDir `
     --license $LicensePath `
     --readme $ReadmePath `
     --icon $IconPath `
@@ -161,9 +186,10 @@ if ($LASTEXITCODE -ne 0) {
     throw "deadlock_make_msi.exe failed with exit code $LASTEXITCODE"
 }
 
-$exeMb = [Math]::Round((Get-Item -LiteralPath $ExePath).Length / 1MB, 2)
+$appBytes = (Get-ChildItem -LiteralPath $AppDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
+$appMb = [Math]::Round($appBytes / 1MB, 2)
 $msiMb = [Math]::Round((Get-Item -LiteralPath $MsiPath).Length / 1MB, 2)
 $sha256 = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash.ToUpperInvariant()
-Write-Host ("EXE Size: {0} MB" -f $exeMb)
-Write-Host ("MSI Size: {0} MB" -f $msiMb)
-Write-Host ("SHA-256:  {0}" -f $sha256)
+Write-Host ("App Dir Size: {0} MB" -f $appMb)
+Write-Host ("MSI Size:     {0} MB" -f $msiMb)
+Write-Host ("SHA-256:      {0}" -f $sha256)

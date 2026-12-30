@@ -16,15 +16,22 @@ from ctypes import wintypes
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+import gc
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import sys
 import threading
 import time
 from typing import Any, Callable
+
+# Prevent OpenBLAS from reserving huge multi-thread virtual commit arenas (~620 MB) on high-core CPUs
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
@@ -4316,8 +4323,24 @@ def run_live_hud(
     owns_api = api_client is None
     api = api_client if api_client is not None else DeadlockAPIClient()
 
+    def _slim_assets_in_place_for_hud(assets_dict: dict[str, Any]) -> None:
+        """Drop non-upgrade abilities (800+ raw ability blobs) from live HUD RAM (~20 MB savings)."""
+        if not owns_api or not isinstance(assets_dict, dict):
+            return
+        raw_items = assets_dict.get("items_by_id")
+        if isinstance(raw_items, dict):
+            slim_items = {
+                iid: item
+                for iid, item in raw_items.items()
+                if isinstance(item, dict) and item.get("type") == "upgrade"
+            }
+            if slim_items and len(slim_items) < len(raw_items):
+                assets_dict["items_by_id"] = slim_items
+                gc.collect()
+
     print("Deadlock Live HUD (100% Local · Patch ML · Instant Tab + In-Shop Visual Guide)")
     assets = api.get_assets()
+    _slim_assets_in_place_for_hud(assets)
     catalog = build_shop_catalog(assets)
     playable_heroes = get_playable_heroes(assets)
     playable_ids = {int(h["id"]) for h in playable_heroes}
@@ -4473,6 +4496,9 @@ def run_live_hud(
                         pmodel or prev[2],
                     )
                     if merged[0] or merged[1] or merged[2] or hid not in hero_analytics_cache:
+                        # Keep at most 1 active hero's 14 MB patch ML co-occurrence matrix in RAM
+                        for old_hid in [k for k in hero_analytics_cache if k != hid]:
+                            hero_analytics_cache.pop(old_hid, None)
                         hero_analytics_cache[hid] = merged
                     if stats or wpa or pmodel:
                         analytics_updated_heroes.add(hid)
@@ -4511,6 +4537,8 @@ def run_live_hud(
                 stats, wpa, stats_fresh = {}, {}, False
 
         with analytics_lock:
+            for old_hid in [k for k in hero_analytics_cache if k != hid]:
+                hero_analytics_cache.pop(old_hid, None)
             hero_analytics_cache[hid] = (stats, wpa, pmodel)
 
         is_fresh = model_fresh if has_model_api else stats_fresh
@@ -4562,6 +4590,7 @@ def run_live_hud(
         dl_cards = _warm_local_hero_cards(api, sorted(playable_ids), timeout_s=5.0)
         if dl_items or dl_heroes or dl_cards:
             fresh_assets = api.get_assets()
+            _slim_assets_in_place_for_hud(fresh_assets)
             fresh_matcher = IconCatalogMatcher(
                 item_icon_paths=fresh_assets.get("item_icon_paths"),
                 hero_icon_paths=fresh_assets.get("hero_icon_paths"),
@@ -4590,6 +4619,7 @@ def run_live_hud(
             fresh_assets = api.get_assets()
             fresh_catalog = build_shop_catalog(fresh_assets)
             if info.get("patch_changed") or info.get("refreshed_icons") or force_check:
+                _slim_assets_in_place_for_hud(fresh_assets)
                 fresh_matcher = IconCatalogMatcher(
                     item_icon_paths=fresh_assets.get("item_icon_paths"),
                     hero_icon_paths=fresh_assets.get("hero_icon_paths"),
@@ -4633,16 +4663,14 @@ def run_live_hud(
                 with state_lock:
                     if not recent_hero_ids:
                         recent_hero_ids[:] = fresh_recent
-                for rid in fresh_recent:
-                    _get_hero_analytics_now(rid, refresh_priority=2)
         if not persona_fresh:
             fresh_names = _get_self_persona_names(api, eff_account_id, timeout_s=5.0)
             if fresh_names:
                 with state_lock:
                     self_persona_names.update(fresh_names)
 
-    # Pre-warm OCR DLLs/engine pool, picker surfaces, icons, and likely hero patch ML models
-    scan_worker.submit(ocr_reader.warmup, 5, priority=1)
+    # Pre-warm compact 2-engine WinRT OCR pool, picker surfaces, and icon assets (defer hero ML until locked)
+    scan_worker.submit(ocr_reader.warmup, 2, priority=1)
     bg_worker.submit(_bg_warm_picker_and_icons, priority=1)
     if controller is not None:
         controller.update(
@@ -4657,14 +4685,8 @@ def run_live_hud(
     if eff_account_id is not None and (not history_fresh or not persona_fresh):
         bg_worker.submit(_bg_refresh_profile_and_history, priority=2)
 
-    warmup_hero_ids: list[int] = []
     if selected_hero_id is not None:
-        warmup_hero_ids.append(selected_hero_id)
-    for rid in recent_hero_ids:
-        if rid not in warmup_hero_ids:
-            warmup_hero_ids.append(rid)
-    for wid in warmup_hero_ids:
-        _get_hero_analytics_now(wid, refresh_priority=1)
+        _get_hero_analytics_now(selected_hero_id, refresh_priority=1)
 
     vk_lbutton = 0x01
     vk_tab = 0x09

@@ -1030,11 +1030,16 @@ class DeadlockAPIClient:
 
         cur_item_urls: dict[str, str] = {}
         cur_hero_urls: dict[str, str] = {}
+        shop_item_count = 0
         refreshed_icons = 0
 
         for iid, item in items_by_id.items():
             if not isinstance(item, dict) or item.get("type") != "upgrade" or not bool(item.get("shopable", True)):
                 continue
+            if not bool(item.get("disabled")) and not (
+                int(item.get("item_tier") or 0) == 5 and int(item.get("cost") or 0) == 9999
+            ):
+                shop_item_count += 1
             url = str(item.get("shop_image") or item.get("image") or "").strip()
             if not url.startswith(("http://", "https://")):
                 continue
@@ -1086,6 +1091,8 @@ class DeadlockAPIClient:
             "last_patch_ts": patch_ts,
             "last_patch_iso": patch_iso,
             "checked_at_ts": int(time.time()),
+            "shop_item_count": shop_item_count,
+            "playable_hero_count": playable_count,
             "item_icon_urls": cur_item_urls,
             "hero_card_urls": cur_hero_urls,
         }
@@ -1099,6 +1106,7 @@ class DeadlockAPIClient:
             "patch_iso": patch_iso,
             "patch_changed": patch_changed,
             "item_count": len(cur_item_urls),
+            "shop_item_count": shop_item_count,
             "playable_hero_count": playable_count,
             "refreshed_icons": refreshed_icons,
             "pruned_models": pruned_models,
