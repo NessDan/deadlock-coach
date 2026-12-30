@@ -30,7 +30,7 @@ Zero cloud LLMs. Zero game memory reads or DLL injection. Zero lag during FPS co
 ## Install
 
 ### Windows Installer (`.msi`) — Recommended
-Download `DeadlockCoach-1.0.0-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/deadlock-coach/releases/latest) and double-click to install per-user:
+Download `DeadlockCoach-1.0.1-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/deadlock-coach/releases/latest) and double-click to install per-user:
 - **No admin / UAC prompt** (`%LocalAppData%\Programs\DeadlockCoach`)
 - **No Python required** — self-contained x64 binary with bundled WinRT OCR and CV engine
 - Adds **Deadlock Coach** to your Start Menu, optionally starts minimized in the system tray at Windows sign-in (`0.0000%` idle CPU), and cleanly closes any running instance on upgrade or uninstall
@@ -106,12 +106,12 @@ Deadlock Coach does **not** send screenshots to an LLM or rely on static hand-wr
 
 | Metric | Measured Value |
 | :--- | :--- |
-| **Tray idle / game closed** (Windows startup) | **`0.0000%` CPU** (measured over 6 s) · `0` GUI timers/wakeups/sec · `~83 MB` Working Set · `1.5 s` single `FindWindowW` check |
+| **Tray idle / game closed** (Windows startup) | **`0.0000%` CPU** (0.0000 s across 10 s steady-state) · `0` GUI timers/wakeups/sec · `~133 MB` Working Set · `1.5 s` single `FindWindowW` check |
 | **Game running, Alt-Tabbed out** | **`0.000%` CPU** · zero captures, zero OCR, zero key polling (`0.25 s` `GetForegroundWindow` check) |
 | **Active FPS combat (TAB released, 1-row reminder on)** | `~0.02%` CPU (polls only the tiny bottom-left `` `$SOULS` `` strip) · `0%` animation CPU between 10 s flash bursts |
 | **Active FPS combat (1-row reminder off)** | `0.000%` CPU · zero background polling |
 | **TAB / Shop scan + ML scoring** | `~11 ms` local inference (native WinRT OCR + NumPy/Pillow CV) |
-| **Frozen Desktop App self-test** | `20.3 ms` · `0.5 px` max optical-centering drift · WinRT OCR verified |
+| **Frozen Desktop App verification** | `--self-test` (`20.4 ms`, `0.5 px` max drift, WinRT OCR OK) + `--gui-smoke-test` (real Win32 window, tray icon & clean `--quit`) |
 | **Standalone `.exe` / `.msi` size** | `83.6 MB` `.exe` · `83.25 MB` per-user `.msi` (zero external runtime) |
 | **Anti-Cheat / VAC safety** | **100% read-only** — standard Windows screen capture + layered `WS_EX_TOPMOST` overlay only. Zero DLL injection, zero process memory reads, zero game file hooks, zero automated inputs |
 | **Privacy & Telemetry** | **100% local vision & ML** — screenshots never leave RAM, zero cloud uploads, zero Steam credentials, zero username collection |
@@ -166,7 +166,7 @@ Requires **Python 3.11+** (`requests`, `Pillow`, `numpy`, `winocr`, `duckdb` for
 ```powershell
 cd deadlock
 py -3 -m unittest discover -s tests -q     # Run fast unit + optical-alignment test suite
-.\scripts\build-msi.ps1 -RebuildExe        # Freeze DeadlockCoach.exe, run --self-test & build dist\DeadlockCoach-1.0.0-win-x64.msi
+.\scripts\build-msi.ps1 -RebuildExe        # Freeze DeadlockCoach.exe, run --self-test + --gui-smoke-test & build dist\DeadlockCoach-1.0.1-win-x64.msi
 .\scripts\build-msi.ps1                    # Fast re-pack of the .msi (~4 s when .exe is unchanged)
 ```
 

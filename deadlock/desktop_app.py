@@ -51,7 +51,7 @@ from deadlock.live_overlay import (
 from deadlock.tab_vision import LocalOcrReader
 
 APP_NAME = "Deadlock Coach"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 STUDIO_SIZE: tuple[int, int] = (488, 434)
 
 _MUTEX_NAME = "Local\\DeadlockCoach_Instance_Mutex"
@@ -532,6 +532,12 @@ def _create_hicon_from_pil(img: Image.Image) -> int:
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
     gdi32.CreateDIBSection.argtypes = [
         wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
         ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
@@ -677,7 +683,12 @@ def render_preview_pack(out_dir: Path) -> list[Path]:
     return saved
 
 
-def _run_desktop_gui(*, start_minimized: bool = False) -> int:
+def _run_desktop_gui(
+    *,
+    start_minimized: bool = False,
+    smoke_test_ms: int | None = None,
+    skip_hud_thread: bool = False,
+) -> int:
     if sys.platform != "win32":
         print("Deadlock Coach desktop tray app is supported on Windows 10/11 only.")
         return 1
@@ -687,6 +698,12 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
     import win32gui  # type: ignore[import-untyped]
 
     enable_per_monitor_dpi_awareness()
+
+    is_smoke = smoke_test_ms is not None
+    ipc_suffix = f"_Smoke_{os.getpid()}" if is_smoke else ""
+    mutex_name = f"{_MUTEX_NAME}{ipc_suffix}"
+    show_event_name = f"{_SHOW_EVENT_NAME}{ipc_suffix}"
+    quit_event_name = f"{_QUIT_EVENT_NAME}{ipc_suffix}"
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -709,19 +726,19 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
 
-    mutex = k32.CreateMutexW(None, False, _MUTEX_NAME)
+    mutex = k32.CreateMutexW(None, False, mutex_name)
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        _signal_named_event(_SHOW_EVENT_NAME)
+        _signal_named_event(show_event_name)
         if mutex:
             k32.CloseHandle(mutex)
         return 0
 
-    show_ev = k32.CreateEventW(None, True, False, _SHOW_EVENT_NAME)
-    quit_ev = k32.CreateEventW(None, True, False, _QUIT_EVENT_NAME)
+    show_ev = k32.CreateEventW(None, True, False, show_event_name)
+    quit_ev = k32.CreateEventW(None, True, False, quit_event_name)
     local_stop_ev = k32.CreateEventW(None, True, False, None)
 
     settings = load_settings()
-    if settings.start_with_windows:
+    if not is_smoke and settings.start_with_windows:
         # Self-heal startup path across upgrades/moves (OpenMic pattern)
         sync_windows_startup_registry(True)
 
@@ -731,21 +748,24 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
         combat_pill_enabled=settings.combat_pill,
     )
 
-    hud_thread = threading.Thread(
-        target=run_live_hud,
-        kwargs={
-            "shop_guide": settings.shop_guide,
-            "combat_pill": settings.combat_pill,
-            "controller": controller,
-        },
-        name="deadlock-hud-engine",
-        daemon=True,
-    )
-    hud_thread.start()
+    hud_thread: threading.Thread | None = None
+    if not skip_hud_thread:
+        hud_thread = threading.Thread(
+            target=run_live_hud,
+            kwargs={
+                "shop_guide": settings.shop_guide,
+                "combat_pill": settings.combat_pill,
+                "controller": controller,
+            },
+            name="deadlock-hud-engine",
+            daemon=True,
+        )
+        hud_thread.start()
 
     WM_TRAY = win32con.WM_APP + 100
     WM_IPC_WAKE = win32con.WM_APP + 101
     TIMER_POLL = 1
+    TIMER_SMOKE = 2
     TRAY_UID = 1
     CMD_OPEN = 1001
     CMD_TOGGLE_ARMED = 1002
@@ -762,6 +782,31 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
     gdi32 = ctypes.windll.gdi32
     dwmapi = ctypes.windll.dwmapi
 
+    user32.AdjustWindowRectEx.argtypes = [
+        ctypes.POINTER(wintypes.RECT),
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    user32.AdjustWindowRectEx.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
     state_ui: dict[str, Any] = {
         "layout": {},
         "hovered": None,
@@ -771,6 +816,7 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
         "tray_added": False,
         "tray_paused": settings.paused,
         "quitting": False,
+        "paint_count": 0,
     }
 
     class _BITMAPINFOHEADER(ctypes.Structure):
@@ -888,6 +934,9 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
             return
         _render_ui(force=True)
         _set_ui_timer(True)
+        if is_smoke:
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+            return
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         try:
             win32gui.SetForegroundWindow(hwnd)
@@ -1015,80 +1064,112 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
         finally:
             win32gui.DestroyMenu(menu)
 
-    def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        if msg == win32con.WM_PAINT:
-            hdc, ps = win32gui.BeginPaint(hwnd)
-            try:
-                buf = state_ui["dib_bytes"]
-                w_d, h_d = state_ui["dib_size"]
-                if buf:
-                    bih = _BITMAPINFOHEADER()
-                    bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-                    bih.biWidth = w_d
-                    bih.biHeight = -h_d
-                    bih.biPlanes = 1
-                    bih.biBitCount = 32
-                    bih.biCompression = 0  # BI_RGB
-                    gdi32.SetDIBitsToDevice(
-                        hdc, 0, 0, w_d, h_d, 0, 0, 0, h_d, buf, ctypes.byref(bih), 0
-                    )
-            finally:
-                win32gui.EndPaint(hwnd, ps)
-            return 0
-        if msg == win32con.WM_ERASEBKGND:
-            return 1
-        if msg == win32con.WM_MOUSEMOVE:
-            lx = ctypes.c_short(lparam & 0xFFFF).value
-            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-            hov = hit_test_studio_control(state_ui["layout"], lx, ly)
-            if hov != state_ui["hovered"]:
-                state_ui["hovered"] = hov
-                _render_ui(force=True)
-            return 0
-        if msg == win32con.WM_LBUTTONUP:
-            lx = ctypes.c_short(lparam & 0xFFFF).value
-            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-            cid = hit_test_studio_control(state_ui["layout"], lx, ly)
-            if cid is not None:
-                _handle_action(cid)
-            return 0
-        if msg == WM_TRAY:
-            if lparam in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
-                _show_window()
-            elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
-                _show_tray_menu(hwnd)
-            return 0
-        if msg == WM_IPC_WAKE:
-            if wparam == 1:
-                _quit_app()
-            elif wparam == 0:
-                _show_window()
-            return 0
-        if msg == win32con.WM_TIMER and wparam == TIMER_POLL:
+    def _on_paint(hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
+        hdc, ps = win32gui.BeginPaint(hwnd)
+        try:
+            state_ui["paint_count"] += 1
+            buf = state_ui["dib_bytes"]
+            w_d, h_d = state_ui["dib_size"]
+            if buf:
+                bih = _BITMAPINFOHEADER()
+                bih.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bih.biWidth = w_d
+                bih.biHeight = -h_d
+                bih.biPlanes = 1
+                bih.biBitCount = 32
+                bih.biCompression = 0  # BI_RGB
+                gdi32.SetDIBitsToDevice(
+                    hdc, 0, 0, w_d, h_d, 0, 0, 0, h_d, buf, ctypes.byref(bih), 0
+                )
+        finally:
+            win32gui.EndPaint(hwnd, ps)
+        return 0
+
+    def _on_erasebkgnd(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
+        return 1
+
+    def _on_mousemove(_hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
+        u_lp = int(lparam) & 0xFFFFFFFF
+        lx = ctypes.c_short(u_lp & 0xFFFF).value
+        ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
+        hov = hit_test_studio_control(state_ui["layout"], lx, ly)
+        if hov != state_ui["hovered"]:
+            state_ui["hovered"] = hov
+            _render_ui(force=True)
+        return 0
+
+    def _on_lbuttonup(_hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
+        u_lp = int(lparam) & 0xFFFFFFFF
+        lx = ctypes.c_short(u_lp & 0xFFFF).value
+        ly = ctypes.c_short((u_lp >> 16) & 0xFFFF).value
+        cid = hit_test_studio_control(state_ui["layout"], lx, ly)
+        if cid is not None:
+            _handle_action(cid)
+        return 0
+
+    def _on_tray(hwnd: int, _msg: int, _wparam: int, lparam: int) -> int:
+        if lparam in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
+            _show_window()
+        elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
+            _show_tray_menu(hwnd)
+        return 0
+
+    def _on_ipc_wake(_hwnd: int, _msg: int, wparam: int, _lparam: int) -> int:
+        if wparam == 1:
+            _quit_app()
+        elif wparam == 0:
+            _show_window()
+        return 0
+
+    def _on_timer(hwnd: int, _msg: int, wparam: int, _lparam: int) -> int:
+        if wparam == TIMER_POLL:
             if win32gui.IsWindowVisible(hwnd):
                 _render_ui(force=False)
             else:
                 _set_ui_timer(False)
             return 0
-        if msg == win32con.WM_CLOSE:
-            if settings.close_to_tray and not state_ui["quitting"]:
-                _hide_window()
-                return 0
+        if wparam == TIMER_SMOKE:
+            user32.KillTimer(hwnd, TIMER_SMOKE)
+            # Exercise hover hit-test, minimize-to-tray, restore (no-activate), and clean quit
+            _on_mousemove(hwnd, win32con.WM_MOUSEMOVE, 0, (180 << 16) | 200)
+            _hide_window()
+            _show_window()
             _quit_app()
             return 0
-        if msg == win32con.WM_ENDSESSION:
-            _quit_app()
+        return 0
+
+    def _on_close(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
+        if settings.close_to_tray and not state_ui["quitting"]:
+            _hide_window()
             return 0
-        if msg == win32con.WM_DESTROY:
-            _remove_tray()
-            win32gui.PostQuitMessage(0)
-            return 0
-        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+        _quit_app()
+        return 0
+
+    def _on_endsession(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
+        _quit_app()
+        return 0
+
+    def _on_destroy(_hwnd: int, _msg: int, _wparam: int, _lparam: int) -> int:
+        _remove_tray()
+        win32gui.PostQuitMessage(0)
+        return 0
 
     hinst = win32api.GetModuleHandle(None)
-    cls_name = f"DeadlockCoachStudioWindow_{os.getpid()}"
+    cls_name = f"DeadlockCoachStudioWindow_{os.getpid()}_{id(state_ui)}"
     wc = win32gui.WNDCLASS()
-    wc.lpfnWndProc = _wnd_proc
+    # Native pywin32 message-map dict lets C DefWindowProcW handle all other messages without 64-bit lparam OverflowError
+    wc.lpfnWndProc = {
+        win32con.WM_PAINT: _on_paint,
+        win32con.WM_ERASEBKGND: _on_erasebkgnd,
+        win32con.WM_MOUSEMOVE: _on_mousemove,
+        win32con.WM_LBUTTONUP: _on_lbuttonup,
+        WM_TRAY: _on_tray,
+        WM_IPC_WAKE: _on_ipc_wake,
+        win32con.WM_TIMER: _on_timer,
+        win32con.WM_CLOSE: _on_close,
+        win32con.WM_ENDSESSION: _on_endsession,
+        win32con.WM_DESTROY: _on_destroy,
+    }
     wc.hInstance = hinst
     wc.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
     wc.hIcon = hicon_armed
@@ -1096,9 +1177,13 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
     cls_atom = win32gui.RegisterClass(wc)
 
     style = win32con.WS_OVERLAPPED | win32con.WS_CAPTION | win32con.WS_SYSMENU | win32con.WS_MINIMIZEBOX
-    rect = win32gui.AdjustWindowRectEx((0, 0, STUDIO_SIZE[0], STUDIO_SIZE[1]), style, False, 0)
-    win_w = rect[2] - rect[0]
-    win_h = rect[3] - rect[1]
+    rc_win = wintypes.RECT(0, 0, STUDIO_SIZE[0], STUDIO_SIZE[1])
+    if user32.AdjustWindowRectEx(ctypes.byref(rc_win), style, False, 0):
+        win_w = int(rc_win.right - rc_win.left)
+        win_h = int(rc_win.bottom - rc_win.top)
+    else:
+        win_w = STUDIO_SIZE[0] + 16
+        win_h = STUDIO_SIZE[1] + 39
     scr_w = max(win_w, int(user32.GetSystemMetrics(0)))
     scr_h = max(win_h, int(user32.GetSystemMetrics(1)))
     wx = max(0, (scr_w - win_w) // 2)
@@ -1153,8 +1238,10 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
 
     if not start_minimized:
         _set_ui_timer(True)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE if is_smoke else win32con.SW_SHOW)
         win32gui.UpdateWindow(hwnd)
+    if is_smoke:
+        user32.SetTimer(hwnd, TIMER_SMOKE, max(50, int(smoke_test_ms)), None)
 
     try:
         win32gui.PumpMessages()
@@ -1164,8 +1251,13 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
         if local_stop_ev:
             k32.SetEvent(local_stop_ev)
         _remove_tray()
-        hud_thread.join(timeout=2.5)
+        if hud_thread is not None:
+            hud_thread.join(timeout=2.5)
         ipc_thread.join(timeout=1.0)
+        try:
+            win32gui.UnregisterClass(cls_atom, hinst)
+        except Exception:
+            pass
         try:
             user32.DestroyIcon(hicon_armed)
             user32.DestroyIcon(hicon_paused)
@@ -1179,6 +1271,8 @@ def _run_desktop_gui(*, start_minimized: bool = False) -> int:
             k32.CloseHandle(local_stop_ev)
         if mutex:
             k32.CloseHandle(mutex)
+    if is_smoke and not start_minimized and state_ui["paint_count"] < 1:
+        return 1
     return 0
 
 
@@ -1195,6 +1289,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
     parser.add_argument("--self-test", action="store_true", help="Run headless self-test and exit.")
     parser.add_argument("--self-test-out", type=Path, default=None, help="Write JSON self-test result to this path.")
+    parser.add_argument(
+        "--gui-smoke-test",
+        action="store_true",
+        help="Launch real Win32 Studio window + tray icon without stealing focus, paint, hide/show, and quit.",
+    )
     parser.add_argument("--render-preview", type=Path, default=None, help="Export headless Studio & icon PNGs and exit.")
     args = parser.parse_args(argv)
 
@@ -1208,6 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test(out_path=args.self_test_out)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.gui_smoke_test:
+        return _run_desktop_gui(start_minimized=False, smoke_test_ms=220)
     if args.render_preview is not None:
         saved = render_preview_pack(args.render_preview)
         for p in saved:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from deadlock.api_client import DeadlockAPIClient
 from deadlock.desktop_app import (
     STUDIO_SIZE,
     DesktopSettings,
+    _run_desktop_gui,
     build_app_icon_image,
     hit_test_studio_control,
     load_settings,
@@ -385,6 +387,11 @@ class TestDesktopStudioAndController(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["studio_size"], list(STUDIO_SIZE))
         self.assertLessEqual(float(res["max_studio_optical_drift_px"]), 2.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Native Win32 Studio GUI smoke test requires Windows")
+    def test_real_win32_studio_window_paint_tray_and_quit(self) -> None:
+        rc = _run_desktop_gui(start_minimized=False, smoke_test_ms=120, skip_hud_thread=True)
+        self.assertEqual(rc, 0)
 
     def test_buy_now_flash_schedule_and_high_contrast_pill_rendering(self) -> None:
         # 1. Verify 4 crisp pulses inside the initial 1.44s burst, 0% idle rest, and 10s periodic repeat

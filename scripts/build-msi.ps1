@@ -2,7 +2,7 @@
 param(
     [Parameter()]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
 
     [Parameter()]
     [switch]$RebuildExe,
@@ -99,6 +99,13 @@ if (-not $SkipSelfTest) {
     $st = Get-Content -LiteralPath $SelfTestJson -Raw | ConvertFrom-Json
     Write-Host ("  Self-Test OK={0} | Frozen={1} | WinRT OCR={2} | StudioDrift={3}px | {4}ms" -f $st.ok, $st.frozen, $st.ocr_available, $st.max_studio_optical_drift_px, $st.elapsed_ms)
     if (-not $st.ok) { throw "DeadlockCoach.exe --self-test reported ok=false" }
+
+    Write-Host "[2c/4] Verifying frozen DeadlockCoach.exe --gui-smoke-test (real Win32 window + tray + quit)..."
+    $guiProc = Start-Process -FilePath $ExePath -ArgumentList @("--gui-smoke-test") -Wait -PassThru -NoNewWindow
+    if ($guiProc.ExitCode -ne 0) {
+        throw "Frozen DeadlockCoach.exe --gui-smoke-test exited with code $($guiProc.ExitCode)"
+    }
+    Write-Host "  Live Win32 GUI + tray smoke test passed (exit 0)."
 }
 
 # 3. Compile native C++20 MSI CustomAction DLL & zero-WiX MSI Builder via VS 2022 cl.exe
