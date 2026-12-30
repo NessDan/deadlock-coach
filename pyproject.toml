@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deadlock-coaching"
-version = "1.0.2"
+version = "1.0.3"
 description = "Deadlock match forensics, 64 Hz Source 2 demo telemetry, tactical contact sheets, and LLM coaching digest toolkit."
 readme = "README.md"
 requires-python = ">=3.11"

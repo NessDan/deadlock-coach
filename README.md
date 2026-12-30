@@ -30,7 +30,7 @@ Zero cloud LLMs. Zero game memory reads or DLL injection. Zero lag during FPS co
 ## Install
 
 ### Windows Installer (`.msi`) — Recommended
-Download `DeadlockCoach-1.0.2-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/deadlock-coach/releases/latest) and double-click to install per-user:
+Download `DeadlockCoach-1.0.3-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/deadlock-coach/releases/latest) and double-click to install per-user:
 - **No admin / UAC prompt** (`%LocalAppData%\Programs\DeadlockCoach`)
 - **No Python required** — self-contained x64 `--onedir` app with bundled WinRT OCR and CV engine (instant cold startup, zero `%TEMP%` extraction)
 - Adds **Deadlock Coach** to your Start Menu, optionally starts minimized in the system tray at Windows sign-in (`~1.9 MB` RAM, `0.0000%` idle CPU — ML & OCR load only when Deadlock opens and unload completely when it closes), and cleanly stops any running instance on upgrade or uninstall
@@ -167,7 +167,7 @@ Requires **Python 3.11+** (`requests`, `Pillow`, `numpy`, `winocr`, `duckdb` for
 ```powershell
 cd deadlock
 py -3 -m unittest discover -s tests -q     # Run fast unit + optical-alignment test suite
-.\scripts\build-msi.ps1 -RebuildExe        # Freeze --onedir DeadlockCoach app, run all 3 smoke tests & build dist\DeadlockCoach-1.0.2-win-x64.msi
+.\scripts\build-msi.ps1 -RebuildExe -InstallLocal # Freeze --onedir DeadlockCoach app, run all 3 smoke tests, build dist\DeadlockCoach-1.0.3-win-x64.msi & upgrade local install
 .\scripts\build-msi.ps1                    # Fast re-pack of the .msi (~4 s when .exe is unchanged)
 ```
 

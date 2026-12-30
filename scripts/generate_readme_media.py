@@ -344,13 +344,16 @@ def generate_all(out_dir: Path) -> list[Path]:
             },
             hovered_control="toggle_armed",
         )
-        stage = Image.new("RGBA", (920, 504), (15, 16, 15, 255))
-        sd = ImageDraw.Draw(stage, "RGBA")
-
-        # Simulated dark Windows 11 titlebar chrome around the 488x434 Studio client area
         wx0, wy0 = 28, 26
         win_w, win_h = studio_im.width, studio_im.height + 32
-        sd.rounded_rectangle((wx0 - 1, wy0 - 1, wx0 + win_w, wy0 + win_h), radius=10, fill=(26, 26, 25, 255), outline=(66, 66, 62, 255), width=1)
+        right_col_w = 356
+        stage_w = wx0 + win_w + 28 + right_col_w + 28
+        stage_h = max(566, wy0 + win_h + 26)
+        stage = Image.new("RGBA", (stage_w, stage_h), (15, 16, 15, 255))
+        sd = ImageDraw.Draw(stage, "RGBA")
+
+        # Simulated dark Windows 11 titlebar chrome around the Studio client area
+        sd.rounded_rectangle((wx0 - 1, wy0 - 1, wx0 + win_w, wy0 + win_h), radius=10, fill=(26, 26, 25, 255))
         mini_ic = build_app_icon_image(16, state="armed")
         stage.alpha_composite(mini_ic, (wx0 + 10, wy0 + 8))
         sd.text((wx0 + 32, wy0 + 9), f"{APP_NAME} {APP_VERSION}", font=load_font("regular", 11), fill=(215, 215, 210, 255))
@@ -359,26 +362,27 @@ def generate_all(out_dir: Path) -> list[Path]:
         sd.line((wx0 + win_w - 24, wy0 + 11, wx0 + win_w - 14, wy0 + 21), fill=(170, 170, 165, 255), width=1)
         sd.line((wx0 + win_w - 14, wy0 + 11, wx0 + win_w - 24, wy0 + 21), fill=(170, 170, 165, 255), width=1)
         stage.alpha_composite(studio_im, (wx0, wy0 + 32))
+        sd.rounded_rectangle((wx0 - 1, wy0 - 1, wx0 + win_w, wy0 + win_h), radius=10, outline=(66, 66, 62, 255), width=1)
 
-        # Right column: System Tray States + Context Menu preview
+        # Right column: System Tray States + Context Menu preview (aligned cleanly to Studio window bottom)
         rx0 = wx0 + win_w + 28
-        rx1 = 892
+        rx1 = stage_w - 28
         sd.text((rx0, 28), "System Tray & Installer", font=f_h, fill=(242, 242, 238, 255))
         sd.text((rx0, 49), "Zero terminal · ~2 MB tray RAM · 0.00% CPU", font=f_m, fill=(148, 148, 142, 255))
 
         # Armed vs Paused tray badges
-        sd.rounded_rectangle((rx0, 76, rx1, 168), radius=8, fill=(24, 25, 24, 255), outline=(48, 49, 47, 255), width=1)
+        sd.rounded_rectangle((rx0, 76, rx1, 174), radius=8, fill=(24, 25, 24, 255), outline=(48, 49, 47, 255), width=1)
         ic_armed = build_app_icon_image(48, state="armed")
         ic_paused = build_app_icon_image(48, state="paused")
-        stage.alpha_composite(ic_armed, (rx0 + 16, 98))
-        sd.text((rx0 + 74, 102), "Armed / Live", font=f_mb, fill=(76, 204, 174, 255))
-        sd.text((rx0 + 74, 120), "Waiting for TAB", font=f_m, fill=(156, 156, 150, 255))
-        stage.alpha_composite(ic_paused, (rx0 + 196, 98))
-        sd.text((rx0 + 254, 102), "Paused", font=f_mb, fill=(242, 166, 90, 255))
-        sd.text((rx0 + 254, 120), "0 captures", font=f_m, fill=(156, 156, 150, 255))
+        stage.alpha_composite(ic_armed, (rx0 + 16, 101))
+        sd.text((rx0 + 74, 105), "Armed / Live", font=f_mb, fill=(76, 204, 174, 255))
+        sd.text((rx0 + 74, 123), "Waiting for TAB", font=f_m, fill=(156, 156, 150, 255))
+        stage.alpha_composite(ic_paused, (rx0 + 196, 101))
+        sd.text((rx0 + 254, 105), "Paused", font=f_mb, fill=(242, 166, 90, 255))
+        sd.text((rx0 + 254, 123), "0 captures", font=f_m, fill=(156, 156, 150, 255))
 
         # Simulated dark tray right-click menu with crisp vector checkmarks
-        sd.rounded_rectangle((rx0, 184, rx1, 412), radius=8, fill=(26, 26, 25, 255), outline=(62, 62, 58, 255), width=1)
+        sd.rounded_rectangle((rx0, 192, rx1, 452), radius=8, fill=(26, 26, 25, 255), outline=(62, 62, 58, 255), width=1)
         menu_items = [
             ("Open Deadlock Coach", True, False, False),
             ("---", False, False, False),
@@ -392,23 +396,24 @@ def generate_all(out_dir: Path) -> list[Path]:
             ("---", False, False, False),
             ("Quit Deadlock Coach", False, False, False),
         ]
-        my = 194
+        my = 205
         for mtxt, is_bold, is_teal, is_checked in menu_items:
             if mtxt == "---":
-                sd.line((rx0 + 10, my + 4, rx1 - 10, my + 4), fill=(46, 46, 44, 255), width=1)
-                my += 9
+                sd.line((rx0 + 10, my + 5, rx1 - 10, my + 5), fill=(46, 46, 44, 255), width=1)
+                my += 12
             else:
                 col = (245, 245, 242, 255) if is_bold else ((114, 224, 196, 255) if is_teal else (196, 196, 190, 255))
                 if is_checked:
                     cx_c, cy_c = rx0 + 18, my + 6
                     sd.line([(cx_c - 3, cy_c), (cx_c, cy_c + 3), (cx_c + 5, cy_c - 3)], fill=(76, 204, 174, 255), width=2)
                 sd.text((rx0 + 34, my), mtxt, font=(f_mb if is_bold else f_m), fill=col)
-                my += 22
+                my += 25
 
-        # Bottom MSI callout badge
-        sd.rounded_rectangle((rx0, 426, rx1, 488), radius=8, fill=(22, 42, 37, 255), outline=(66, 152, 132, 255), width=1)
-        sd.text((rx0 + 14, 438), "Per-User Windows Installer (.msi)", font=f_mb, fill=(114, 224, 196, 255))
-        sd.text((rx0 + 14, 458), "No Python · Zero UAC · Clean auto-upgrade", font=f_m, fill=(196, 222, 214, 255))
+        # Bottom MSI callout badge (flush with Studio window bottom)
+        sd.rounded_rectangle((rx0, 470, rx1, wy0 + win_h), radius=8, fill=(22, 42, 37, 255), outline=(66, 152, 132, 255), width=1)
+        sd.text((rx0 + 14, 486), "Per-User Windows Installer (.msi)", font=f_mb, fill=(114, 224, 196, 255))
+        sd.text((rx0 + 14, 507), "No Python · Zero UAC · Silent auto-upgrade", font=f_m, fill=(196, 222, 214, 255))
+        sd.text((rx0 + 14, 526), "Per-Monitor V2 DPI · On-demand ML worker", font=f_m, fill=(150, 186, 176, 255))
 
         p_studio = out_dir / "desktop-studio-app.png"
         stage.convert("RGB").save(p_studio, format="PNG", optimize=True)

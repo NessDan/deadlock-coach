@@ -31,8 +31,8 @@ import time
 from typing import Any, Callable
 
 APP_NAME = "Deadlock Coach"
-APP_VERSION = "1.0.2"
-STUDIO_SIZE: tuple[int, int] = (488, 434)
+APP_VERSION = "1.0.3"
+STUDIO_SIZE: tuple[int, int] = (540, 496)
 CARD_SIZE: tuple[int, int] = (300, 194)
 MINI_PILL_SIZE: tuple[int, int] = (300, 70)
 
@@ -49,8 +49,8 @@ _STUDIO_PANEL_HOVER = (35, 37, 36, 255)
 _STUDIO_BORDER = (52, 52, 49, 255)
 _STUDIO_BORDER_HOVER = (86, 152, 136, 255)
 _STUDIO_INK_WHITE = (248, 248, 245, 255)
-_STUDIO_INK_PRIMARY = (232, 232, 228, 255)
-_STUDIO_INK_MUTED = (146, 146, 140, 255)
+_STUDIO_INK_PRIMARY = (238, 238, 234, 255)
+_STUDIO_INK_MUTED = (172, 172, 166, 255)
 _STUDIO_TEAL = (76, 204, 174, 255)
 _STUDIO_TEAL_BG = (22, 54, 47, 255)
 _STUDIO_TEAL_BORDER = (72, 176, 150, 255)
@@ -194,6 +194,63 @@ def _enable_dpi_awareness_stdlib() -> None:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
+
+
+def _query_window_dpi(hwnd: int | None = None) -> int:
+    """Query exact Per-Monitor V2 DPI for `hwnd` (or system DPI), falling back to 96."""
+    if sys.platform != "win32":
+        return 96
+    try:
+        u32 = ctypes.windll.user32
+        if hwnd:
+            try:
+                u32.GetDpiForWindow.argtypes = [wintypes.HWND]
+                u32.GetDpiForWindow.restype = wintypes.UINT
+                dpi = int(u32.GetDpiForWindow(hwnd) or 0)
+                if dpi > 0:
+                    return dpi
+            except Exception:
+                pass
+        try:
+            u32.GetDpiForSystem.argtypes = []
+            u32.GetDpiForSystem.restype = wintypes.UINT
+            dpi = int(u32.GetDpiForSystem() or 0)
+            if dpi > 0:
+                return dpi
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return 96
+
+
+def _adjust_window_rect_for_dpi(
+    client_w: int,
+    client_h: int,
+    style: int,
+    ex_style: int,
+    dpi: int,
+) -> tuple[int, int]:
+    """Return outer window `(width, height)` for physical client size at exact `dpi`."""
+    user32 = ctypes.windll.user32
+    rc = wintypes.RECT(0, 0, int(client_w), int(client_h))
+    try:
+        user32.AdjustWindowRectExForDpi.argtypes = [
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+            wintypes.UINT,
+        ]
+        user32.AdjustWindowRectExForDpi.restype = wintypes.BOOL
+        if user32.AdjustWindowRectExForDpi(ctypes.byref(rc), style, False, ex_style, int(dpi)):
+            return (int(rc.right - rc.left), int(rc.bottom - rc.top))
+    except Exception:
+        pass
+    if user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, ex_style):
+        return (int(rc.right - rc.left), int(rc.bottom - rc.top))
+    scale = max(1.0, float(dpi) / 96.0)
+    return (int(client_w) + int(round(16 * scale)), int(client_h) + int(round(39 * scale)))
 
 
 def _is_deadlock_window_open_ctypes() -> bool:
@@ -419,23 +476,25 @@ def _draw_toggle_switch(
     y0: int,
     is_on: bool,
     *,
-    width: int = 38,
-    height: int = 20,
+    width: int = 44,
+    height: int = 24,
+    border_w: int = 1,
 ) -> tuple[float, float, float, float]:
     box = (float(x0), float(y0), float(x0 + width), float(y0 + height))
+    inset = max(3, int(round(height * 0.14)))
     if is_on:
         track_bg = (31, 157, 133, 255)
         track_bd = (86, 214, 184, 255)
         knob_c = (248, 252, 250, 255)
-        kx = x0 + width - height + 3
+        kx = x0 + width - height + inset
     else:
         track_bg = (46, 46, 44, 255)
         track_bd = (74, 74, 70, 255)
         knob_c = (158, 158, 152, 255)
-        kx = x0 + 3
-    draw.rounded_rectangle(box, radius=height // 2, fill=track_bg, outline=track_bd, width=1)
-    knob_d = height - 6
-    draw.ellipse((kx, y0 + 3, kx + knob_d, y0 + 3 + knob_d), fill=knob_c)
+        kx = x0 + inset
+    draw.rounded_rectangle(box, radius=height // 2, fill=track_bg, outline=track_bd, width=max(1, border_w))
+    knob_d = max(6, height - inset * 2)
+    draw.ellipse((kx, y0 + inset, kx + knob_d, y0 + inset + knob_d), fill=knob_c)
     return box
 
 
@@ -445,26 +504,33 @@ def render_studio_window_image(
     *,
     hovered_control: str | None = None,
     out_layout: dict[str, Any] | None = None,
+    dpi_scale: float = 1.0,
 ) -> Any:
-    """Render the warm-obsidian `488x434` Deadlock Coach Desktop Studio UI at 1:1 physical pixels."""
+    """Render the warm-obsidian Deadlock Coach Desktop Studio UI natively scaled for Windows DPI."""
     from PIL import Image, ImageDraw
 
     st = status or {}
-    w, h = STUDIO_SIZE
+    s = max(0.75, min(3.0, float(dpi_scale)))
+
+    def px(val: float) -> int:
+        return max(1, int(round(float(val) * s)))
+
+    w, h = px(STUDIO_SIZE[0]), px(STUDIO_SIZE[1])
+    bw = max(1, int(round(1.0 * s)))
     img = Image.new("RGBA", (w, h), _STUDIO_BG)
     draw = ImageDraw.Draw(img, "RGBA")
 
     controls: list[dict[str, Any]] = []
     pills: list[dict[str, Any]] = []
 
-    f_title = _studio_load_font("bold", 17)
-    f_sub = _studio_load_font("mono", 10)
-    f_badge = _studio_load_font("mono_bold", 10)
-    f_row_title = _studio_load_font("bold", 12)
-    f_row_sub = _studio_load_font("regular", 11)
-    f_btn = _studio_load_font("mono_bold", 11)
+    f_title = _studio_load_font("bold", px(20))
+    f_sub = _studio_load_font("regular", px(12))
+    f_badge = _studio_load_font("mono_bold", px(11.5))
+    f_row_title = _studio_load_font("bold", px(14.5))
+    f_row_sub = _studio_load_font("regular", px(12.5))
+    f_btn = _studio_load_font("bold", px(13))
 
-    pad = 18
+    pad = px(18)
     inner_w = w - pad * 2
 
     # --- 1. Header ---
@@ -472,14 +538,16 @@ def render_studio_window_image(
     in_fg = bool(st.get("in_deadlock_fg", False))
     hero_name = str(st.get("active_hero_name") or "").strip()
 
-    app_ic = build_app_icon_image(30, state=("paused" if paused else "armed"))
-    img.alpha_composite(app_ic, (pad, 14))
-    _studio_draw_vertically_centered_left_text(draw, pad + 39, 12, 33, APP_NAME, f_title, _STUDIO_INK_WHITE)
+    ic_sz = px(34)
+    app_ic = build_app_icon_image(ic_sz, state=("paused" if paused else "armed"))
+    img.alpha_composite(app_ic, (pad, px(14)))
+    tx_hdr = pad + ic_sz + px(11)
+    _studio_draw_vertically_centered_left_text(draw, tx_hdr, px(11), px(35), APP_NAME, f_title, _STUDIO_INK_WHITE)
     _studio_draw_vertically_centered_left_text(
         draw,
-        pad + 39,
-        32,
-        46,
+        tx_hdr,
+        px(35),
+        px(52),
         f"v{APP_VERSION} · 100% Local · VAC-Safe",
         f_sub,
         _STUDIO_INK_MUTED,
@@ -495,34 +563,37 @@ def render_studio_window_image(
         st_lbl = "ARMED"
         st_bg, st_bd, st_fg = _STUDIO_TEAL_BG, _STUDIO_TEAL_BORDER, _STUDIO_TEAL
 
-    st_w = int(math.ceil(_studio_measure_text(draw, st_lbl, f_badge)[0])) + 18
+    st_pad_x = px(10)
+    st_w = int(math.ceil(_studio_measure_text(draw, st_lbl, f_badge)[0])) + st_pad_x * 2
     _studio_draw_optically_centered_pill(
         draw,
         w - pad - st_w,
-        18,
+        px(19),
         st_lbl,
         font=f_badge,
         bg=st_bg,
         border=st_bd,
         fg=st_fg,
-        pad_x=9,
-        height=22,
-        radius=6,
+        pad_x=st_pad_x,
+        height=px(26),
+        radius=px(6),
         layout_records=pills,
         pill_id="studio_status",
     )
 
-    draw.line((pad, 54, w - pad, 54), fill=_STUDIO_BORDER, width=1)
+    draw.line((pad, px(60), w - pad, px(60)), fill=_STUDIO_BORDER, width=bw)
 
     # --- 2. Current-Patch ML Telemetry Card ---
-    py0, py1 = 64, 128
-    draw.rounded_rectangle((pad, py0, w - pad, py1), radius=8, fill=_STUDIO_PANEL, outline=_STUDIO_BORDER, width=1)
+    py0, py1 = px(70), px(144)
+    draw.rounded_rectangle((pad, py0, w - pad, py1), radius=px(8), fill=_STUDIO_PANEL, outline=_STUDIO_BORDER, width=bw)
 
     sync_busy = bool(st.get("sync_in_progress", False))
     ref_txt = "SYNCING..." if sync_busy else "REFRESH PATCH"
-    ref_w = int(math.ceil(_studio_measure_text(draw, ref_txt, f_badge)[0])) + 18
-    ref_x0 = w - pad - 12 - ref_w
-    ref_y0 = py0 + (py1 - py0 - 26) // 2
+    ref_pad_x = px(11)
+    ref_h = px(30)
+    ref_w = int(math.ceil(_studio_measure_text(draw, ref_txt, f_badge)[0])) + ref_pad_x * 2
+    ref_x0 = w - pad - px(13) - ref_w
+    ref_y0 = py0 + (py1 - py0 - ref_h) // 2
     ref_hov = hovered_control == "refresh_patch"
     _studio_draw_optically_centered_pill(
         draw,
@@ -533,25 +604,26 @@ def render_studio_window_image(
         bg=((36, 56, 52, 255) if ref_hov else (34, 36, 35, 255)),
         border=(_STUDIO_TEAL_BORDER if ref_hov else (74, 78, 76, 255)),
         fg=(_STUDIO_TEAL if ref_hov else _STUDIO_INK_PRIMARY),
-        pad_x=9,
-        height=26,
-        radius=6,
+        pad_x=ref_pad_x,
+        height=ref_h,
+        radius=px(6),
         layout_records=pills,
         pill_id="refresh_patch",
     )
-    controls.append({"id": "refresh_patch", "box": (ref_x0, ref_y0, ref_x0 + ref_w, ref_y0 + 26)})
+    controls.append({"id": "refresh_patch", "box": (ref_x0, ref_y0, ref_x0 + ref_w, ref_y0 + ref_h)})
 
     patch_lbl = str(st.get("patch_label") or "Current Patch")
     item_cnt = int(st.get("shop_item_count") or st.get("cached_item_icons") or 0)
     hero_cnt = int(st.get("playable_hero_count") or st.get("cached_hero_icons") or 0)
     ocr_tag = "WinRT OCR ON" if st.get("ocr_available", True) else "Icon CV"
-    max_info_w = max(120.0, float(ref_x0 - (pad + 12) - 10))
+    info_x = pad + px(14)
+    max_info_w = max(float(px(140)), float(ref_x0 - info_x - px(12)))
 
     _studio_draw_vertically_centered_left_text(
         draw,
-        pad + 12,
-        py0 + 7,
-        py0 + 22,
+        info_x,
+        py0 + px(7),
+        py0 + px(24),
         "CURRENT-PATCH ML ENGINE",
         f_badge,
         _STUDIO_TEAL,
@@ -562,10 +634,10 @@ def render_studio_window_image(
         f_row_title,
         max_info_w,
     )
-    _studio_draw_vertically_centered_left_text(draw, pad + 12, py0 + 22, py0 + 42, line1, f_row_title, _STUDIO_INK_WHITE)
+    _studio_draw_vertically_centered_left_text(draw, info_x, py0 + px(24), py0 + px(47), line1, f_row_title, _STUDIO_INK_WHITE)
     sub_msg = str(st.get("last_status_line") or f"{ocr_tag} · Click any card row to pin")
     line2 = _studio_truncate_text(draw, sub_msg, f_row_sub, max_info_w)
-    _studio_draw_vertically_centered_left_text(draw, pad + 12, py0 + 42, py0 + 58, line2, f_row_sub, _STUDIO_INK_MUTED)
+    _studio_draw_vertically_centered_left_text(draw, info_x, py0 + px(47), py0 + px(66), line2, f_row_sub, _STUDIO_INK_MUTED)
 
     # --- 3. Five Tactile Toggle Rows ---
     rows = (
@@ -601,30 +673,40 @@ def render_studio_window_image(
         ),
     )
 
-    ry = 138
-    row_h = 42
-    row_gap = 6
+    ry = px(154)
+    row_h = px(48)
+    row_gap = px(7)
+    tog_w = px(44)
+    tog_h = px(24)
     for cid, title, desc, is_on in rows:
         is_hov = hovered_control == cid
         r_bg = _STUDIO_PANEL_HOVER if is_hov else _STUDIO_PANEL
         r_bd = _STUDIO_BORDER_HOVER if is_hov else _STUDIO_BORDER
-        draw.rounded_rectangle((pad, ry, w - pad, ry + row_h), radius=7, fill=r_bg, outline=r_bd, width=1)
-        _draw_toggle_switch(draw, w - pad - 12 - 38, ry + (row_h - 20) // 2, bool(is_on))
-        avail_w = float(inner_w - 72)
+        draw.rounded_rectangle((pad, ry, w - pad, ry + row_h), radius=px(8), fill=r_bg, outline=r_bd, width=bw)
+        _draw_toggle_switch(
+            draw,
+            w - pad - px(14) - tog_w,
+            ry + (row_h - tog_h) // 2,
+            bool(is_on),
+            width=tog_w,
+            height=tog_h,
+            border_w=bw,
+        )
+        avail_w = float(inner_w - tog_w - px(42))
         _studio_draw_vertically_centered_left_text(
             draw,
-            pad + 12,
-            ry + 5,
-            ry + 22,
+            pad + px(14),
+            ry + px(6),
+            ry + px(26),
             _studio_truncate_text(draw, title, f_row_title, avail_w),
             f_row_title,
             _STUDIO_INK_PRIMARY,
         )
         _studio_draw_vertically_centered_left_text(
             draw,
-            pad + 12,
-            ry + 22,
-            ry + 38,
+            pad + px(14),
+            ry + px(26),
+            ry + px(43),
             _studio_truncate_text(draw, desc, f_row_sub, avail_w),
             f_row_sub,
             _STUDIO_INK_MUTED,
@@ -633,9 +715,9 @@ def render_studio_window_image(
         ry += row_h + row_gap
 
     # --- 4. Footer Action Buttons ---
-    by0 = 386
-    btn_h = 32
-    btn_gap = 8
+    by0 = px(438)
+    btn_h = px(38)
+    btn_gap = px(10)
     btn_w = (inner_w - btn_gap * 2) // 3
     footer_specs = (
         ("switch_hero", "Switch Hero", (32, 34, 33, 255), (68, 72, 70, 255), _STUDIO_INK_PRIMARY),
@@ -650,13 +732,14 @@ def render_studio_window_image(
             bg = (min(255, bg[0] + 14), min(255, bg[1] + 14), min(255, bg[2] + 14), 255)
             bd = fg
         box = (float(bx0), float(by0), float(bx1), float(by0 + btn_h))
-        draw.rounded_rectangle(box, radius=7, fill=bg, outline=bd, width=1)
+        draw.rounded_rectangle(box, radius=px(8), fill=bg, outline=bd, width=bw)
         ink_box = _studio_draw_centered_text(draw, box, label, f_btn, fg)
         pills.append({"id": cid, "text": label, "box": box, "ink_box": ink_box})
         controls.append({"id": cid, "box": (bx0, by0, bx1, by0 + btn_h)})
 
     if out_layout is not None:
-        out_layout["size"] = STUDIO_SIZE
+        out_layout["size"] = (w, h)
+        out_layout["dpi_scale"] = s
         out_layout["controls"] = controls
         out_layout["pills"] = pills
     return img
@@ -1526,6 +1609,7 @@ def _run_worker_smoke_test() -> int:
 def _run_desktop_gui(
     *,
     start_minimized: bool = False,
+    show_no_activate: bool = False,
     smoke_test_ms: int | None = None,
     skip_hud_thread: bool = False,
 ) -> int:
@@ -1706,6 +1790,11 @@ def _run_desktop_gui(
         ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
     ]
     user32.AdjustWindowRectEx.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
     user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
@@ -1741,6 +1830,7 @@ def _run_desktop_gui(
     WM_LBUTTONUP = 0x0202
     WM_LBUTTONDBLCLK = 0x0203
     WM_RBUTTONUP = 0x0205
+    WM_DPICHANGED = 0x02E0
     WM_APP = 0x8000
     WM_TRAY = WM_APP + 100
     WM_IPC_WAKE = WM_APP + 101
@@ -1750,6 +1840,9 @@ def _run_desktop_gui(
     WS_CAPTION = 0x00C00000
     WS_SYSMENU = 0x00080000
     WS_MINIMIZEBOX = 0x00020000
+    SWP_NOMOVE = 0x0002
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
     SW_HIDE = 0
     SW_SHOW = 5
     SW_SHOWNOACTIVATE = 4
@@ -1799,11 +1892,17 @@ def _run_desktop_gui(
     hicon_armed = _create_tray_hicon_stdlib("armed")
     hicon_paused = _create_tray_hicon_stdlib("paused")
 
+    init_dpi = _query_window_dpi(None)
+    init_scale = max(1.0, min(3.0, float(init_dpi) / 96.0))
+    style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+
     state_ui: dict[str, Any] = {
         "layout": {},
         "hovered": None,
         "dib_bytes": b"",
-        "dib_size": STUDIO_SIZE,
+        "dib_size": (int(round(STUDIO_SIZE[0] * init_scale)), int(round(STUDIO_SIZE[1] * init_scale))),
+        "dpi": init_dpi,
+        "dpi_scale": init_scale,
         "last_sig": None,
         "tray_added": False,
         "tray_paused": settings.paused,
@@ -1871,12 +1970,19 @@ def _run_desktop_gui(
             snap["last_status_line"],
             snap["sync_in_progress"],
             state_ui["hovered"],
+            round(float(state_ui["dpi_scale"]), 3),
         )
         if not force and sig == state_ui["last_sig"]:
             return
         state_ui["last_sig"] = sig
         lay: dict[str, Any] = {}
-        im = render_studio_window_image(settings, snap, hovered_control=state_ui["hovered"], out_layout=lay)
+        im = render_studio_window_image(
+            settings,
+            snap,
+            hovered_control=state_ui["hovered"],
+            out_layout=lay,
+            dpi_scale=float(state_ui["dpi_scale"]),
+        )
         # Zero-NumPy RGBA -> BGRA pack inside Pillow's C core
         state_ui["dib_bytes"] = im.convert("RGBA").tobytes("raw", "BGRA")
         state_ui["dib_size"] = im.size
@@ -2087,6 +2193,26 @@ def _run_desktop_gui(
                 if user32.IsWindowVisible(hwnd):
                     _render_ui(force=False)
                 return 0
+            if msg == WM_DPICHANGED:
+                new_dpi = int(wparam) & 0xFFFF
+                if new_dpi > 0:
+                    new_scale = max(1.0, min(3.0, float(new_dpi) / 96.0))
+                    state_ui["dpi"] = new_dpi
+                    state_ui["dpi_scale"] = new_scale
+                    cw = int(round(STUDIO_SIZE[0] * new_scale))
+                    ch = int(round(STUDIO_SIZE[1] * new_scale))
+                    ow, oh = _adjust_window_rect_for_dpi(cw, ch, style, 0, new_dpi)
+                    try:
+                        sug = ctypes.cast(lparam, ctypes.POINTER(wintypes.RECT)).contents
+                        user32.SetWindowPos(
+                            hwnd, None, int(sug.left), int(sug.top), ow, oh, SWP_NOZORDER | SWP_NOACTIVATE
+                        )
+                    except Exception:
+                        user32.SetWindowPos(
+                            hwnd, None, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                        )
+                    _render_ui(force=True)
+                return 0
             if msg == WM_TIMER:
                 if wparam == TIMER_POLL:
                     if user32.IsWindowVisible(hwnd):
@@ -2140,14 +2266,9 @@ def _run_desktop_gui(
     if not cls_atom:
         raise RuntimeError(f"RegisterClassExW failed for {cls_name}")
 
-    style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-    rc_win = wintypes.RECT(0, 0, STUDIO_SIZE[0], STUDIO_SIZE[1])
-    if user32.AdjustWindowRectEx(ctypes.byref(rc_win), style, False, 0):
-        win_w = int(rc_win.right - rc_win.left)
-        win_h = int(rc_win.bottom - rc_win.top)
-    else:
-        win_w = STUDIO_SIZE[0] + 16
-        win_h = STUDIO_SIZE[1] + 39
+    init_cw = int(round(STUDIO_SIZE[0] * init_scale))
+    init_ch = int(round(STUDIO_SIZE[1] * init_scale))
+    win_w, win_h = _adjust_window_rect_for_dpi(init_cw, init_ch, style, 0, init_dpi)
     scr_w = max(win_w, int(user32.GetSystemMetrics(0)))
     scr_h = max(win_h, int(user32.GetSystemMetrics(1)))
     wx = max(0, (scr_w - win_w) // 2)
@@ -2171,6 +2292,16 @@ def _run_desktop_gui(
         user32.UnregisterClassW(cls_name, hinst)
         raise RuntimeError("CreateWindowExW failed for Studio window")
     hwnd_box[0] = int(hwnd)
+
+    actual_dpi = _query_window_dpi(hwnd)
+    if actual_dpi != init_dpi and actual_dpi > 0:
+        actual_scale = max(1.0, min(3.0, float(actual_dpi) / 96.0))
+        state_ui["dpi"] = actual_dpi
+        state_ui["dpi_scale"] = actual_scale
+        cw2 = int(round(STUDIO_SIZE[0] * actual_scale))
+        ch2 = int(round(STUDIO_SIZE[1] * actual_scale))
+        ow2, oh2 = _adjust_window_rect_for_dpi(cw2, ch2, style, 0, actual_dpi)
+        user32.SetWindowPos(hwnd, None, 0, 0, ow2, oh2, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
 
     # Apply Windows 11 dark titlebar & rounded corners (exact OpenMic polish)
     dark = ctypes.c_int(1)
@@ -2205,7 +2336,7 @@ def _run_desktop_gui(
     if not start_minimized:
         _render_ui(force=True)
         _set_ui_timer(True)
-        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE if is_smoke else SW_SHOW)
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE if (is_smoke or show_no_activate) else SW_SHOW)
         user32.UpdateWindow(hwnd)
     else:
         # Trim startup working set once tray initialization settles (0 Pillow / 0 NumPy loaded!)
@@ -2248,6 +2379,7 @@ def _run_desktop_gui(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="DeadlockCoach", description="Deadlock Coach Desktop Tray App")
     parser.add_argument("--minimized", "--tray", action="store_true", help="Start minimized in the Windows system tray.")
+    parser.add_argument("--show-noactivate", action="store_true", help="Open the Studio window without stealing focus.")
     parser.add_argument("--quit", "--exit", dest="quit_running", action="store_true", help="Gracefully stop a running instance.")
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
     parser.add_argument("--self-test", action="store_true", help="Run headless self-test and exit.")
@@ -2305,7 +2437,10 @@ def main(argv: list[str] | None = None) -> int:
             print(str(p))
         return 0
 
-    return _run_desktop_gui(start_minimized=bool(args.minimized))
+    return _run_desktop_gui(
+        start_minimized=bool(args.minimized),
+        show_no_activate=bool(args.show_noactivate),
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

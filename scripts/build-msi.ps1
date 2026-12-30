@@ -2,13 +2,16 @@
 param(
     [Parameter()]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = "1.0.2",
+    [string]$Version = "1.0.3",
 
     [Parameter()]
     [switch]$RebuildExe,
 
     [Parameter()]
-    [switch]$SkipSelfTest
+    [switch]$SkipSelfTest,
+
+    [Parameter()]
+    [switch]$InstallLocal
 )
 
 Set-StrictMode -Version Latest
@@ -159,7 +162,7 @@ $compileBat = Join-Path $BuildDir "compile_msi_tools.cmd"
     "if errorlevel 1 exit /b 1"
     "cl /nologo /W4 /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE /Fo`"$ObjDir\\`" /LD `"$CaCpp`" /link /DEF:`"$CaDef`" /OUT:`"$CaDllPath`" msi.lib advapi32.lib user32.lib"
     "if errorlevel 1 exit /b 1"
-    "cl /nologo /W4 /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE /Fo`"$ObjDir\\`" `"$MakeMsiCpp`" /link /OUT:`"$BuilderPath`" msi.lib ole32.lib shell32.lib user32.lib advapi32.lib"
+    "cl /nologo /W4 /O2 /MT /EHsc /std:c++20 /DUNICODE /D_UNICODE /Fo`"$ObjDir\\`" `"$MakeMsiCpp`" /link /OUT:`"$BuilderPath`" msi.lib ole32.lib shell32.lib user32.lib advapi32.lib version.lib"
     "if errorlevel 1 exit /b 1"
 ) | Set-Content -LiteralPath $compileBat -Encoding ASCII
 
@@ -193,3 +196,88 @@ $sha256 = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash.ToUpperInv
 Write-Host ("App Dir Size: {0} MB" -f $appMb)
 Write-Host ("MSI Size:     {0} MB" -f $msiMb)
 Write-Host ("SHA-256:      {0}" -f $sha256)
+
+if ($InstallLocal) {
+    Write-Host "[5/5] Upgrading local per-user installation silently via msiexec..."
+    $wasRunning = @(Get-Process -Name DeadlockCoach -ErrorAction SilentlyContinue).Count -gt 0
+    $studioVisible = (& py -3 -c "import ctypes; u32=ctypes.windll.user32; found=[False]; CB=ctypes.WINFUNCTYPE(ctypes.c_bool,ctypes.c_void_p,ctypes.c_void_p); buf=ctypes.create_unicode_buffer(256); u32.EnumWindows(CB(lambda h,_:(buf.__setitem__(0,'\0'),u32.GetWindowTextW(h,buf,256),(found.__setitem__(0,True) if buf.value.startswith('Deadlock Coach ') and u32.IsWindowVisible(h) else None),True)[-1]),0); print('1' if found[0] else '0')").Trim() -eq "1"
+
+    # If rebuilding the exact same ProductVersion locally (same ProductCode), uninstall that
+    # exact ProductCode first so Windows Installer performs a fresh install instead of error 1638.
+    # Version bumps (e.g. 1.0.2 -> 1.0.3) go straight through MSI MajorUpgrade with zero pre-uninstall.
+    $targetVerInt = 0
+    $verParts = $Version.Split('.')
+    if ($verParts.Count -ge 3) {
+        $targetVerInt = ([int]$verParts[0] -shl 24) -bor ([int]$verParts[1] -shl 16) -bor [int]$verParts[2]
+    }
+    $sameVerUninst = @(
+        Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -eq 'Deadlock Coach' -and $_.DisplayVersion -eq $Version }
+    )
+    foreach ($entry in $sameVerUninst) {
+        $pc = $entry.PSChildName
+        if ($pc -match '^\{[0-9A-Fa-f-]+\}$') {
+            Write-Host "  Same version ($Version) already installed ($pc); removing before reinstalling..."
+            $rmProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", $pc, "/qn", "/norestart") -Wait -PassThru -NoNewWindow
+            if ($rmProc.ExitCode -ne 0 -and $rmProc.ExitCode -ne 1605) {
+                throw "Failed removing existing same-version install ${pc} (exit $($rmProc.ExitCode))"
+            }
+        }
+    }
+
+    $MsiLog = Join-Path $BuildDir "msi_install_local.log"
+    if (Test-Path -LiteralPath $MsiLog) { Remove-Item -LiteralPath $MsiLog -Force }
+    $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $MsiPath, "/qn", "/norestart", "/l*v", $MsiLog) -Wait -PassThru -NoNewWindow
+    if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
+        Write-Warning "msiexec exited with code $($msiProc.ExitCode). Tail of ${MsiLog}:"
+        if (Test-Path -LiteralPath $MsiLog) { Get-Content -LiteralPath $MsiLog -Tail 40 }
+        throw "Local MSI upgrade failed with exit code $($msiProc.ExitCode)"
+    }
+
+    $InstalledDir = Join-Path $env:LOCALAPPDATA "Programs\DeadlockCoach"
+    $InstalledExe = Join-Path $InstalledDir "DeadlockCoach.exe"
+    if (-not (Test-Path -LiteralPath $InstalledExe)) {
+        throw "Expected installed binary missing after MSI upgrade: $InstalledExe"
+    }
+
+    # Verify every file from build\Release\DeadlockCoach landed intact in %LocalAppData%\Programs\DeadlockCoach
+    $buildFiles = @(Get-ChildItem -LiteralPath $AppDir -Recurse -File)
+    $instFiles = @(Get-ChildItem -LiteralPath $InstalledDir -Recurse -File)
+    $instSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $instFiles) { [void]$instSet.Add($f.FullName.Substring($InstalledDir.Length + 1)) }
+    $missingFiles = @()
+    foreach ($f in $buildFiles) {
+        $rel = $f.FullName.Substring($AppDir.Length + 1)
+        if (-not $instSet.Contains($rel)) { $missingFiles += $rel }
+    }
+    if ($missingFiles.Count -gt 0) {
+        $sample = ($missingFiles | Select-Object -First 10) -join ", "
+        throw "Installed directory is missing $($missingFiles.Count) files after MSI upgrade (e.g. $sample)"
+    }
+
+    # Verify installed DeadlockCoach.exe boots cleanly (--self-test + --gui-smoke-test) with hard timeout
+    foreach ($flag in @("--self-test", "--gui-smoke-test")) {
+        $p = Start-Process -FilePath $InstalledExe -ArgumentList @($flag) -PassThru
+        if (-not $p.WaitForExit(25000)) {
+            try { $p.Kill() } catch {}
+            throw "Installed DeadlockCoach.exe $flag timed out after 25s!"
+        }
+        if ($p.ExitCode -ne 0) {
+            throw "Installed DeadlockCoach.exe $flag failed with exit code $($p.ExitCode)"
+        }
+    }
+
+    $instCount = @(Get-ChildItem 'HKCU:\Software\Microsoft\Installer\Products' -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.ProductName -eq 'Deadlock Coach' }).Count
+    Write-Host ("  Installed OK -> {0} ({1} files verified, smoke tests OK, HKCU MSI entries: {2})" -f $InstalledExe, $instFiles.Count, $instCount)
+    if ($instCount -ne 1) {
+        throw "Expected exactly 1 Deadlock Coach entry in HKCU Installer Products after upgrade, found $instCount"
+    }
+
+    if ($studioVisible) {
+        Write-Host "  Restoring open Studio window in-place (--show-noactivate)..."
+        $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$InstalledExe`" --show-noactivate" }
+    } elseif ($wasRunning) {
+        Write-Host "  Restarting tray app silently (--minimized)..."
+        $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$InstalledExe`" --minimized" }
+    }
+}

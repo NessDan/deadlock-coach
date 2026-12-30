@@ -19,7 +19,7 @@ Self-contained Deadlock live item coach, desktop tray app, Windows `.msi` instal
   - `steam_local.py` — zero-config local Steam identity (`loginusers.vdf`) and Deadlock shop category keybind auto-discovery
   - `tab_vision.py` — 100% local Tab-screen CV + Windows native WinRT OCR (`winocr`), temporal `MatchStateTracker`, and Deadlock Shop UI tab/item-card locator
   - `live_overlay.py` — DPI-aware Win32 `UpdateLayeredWindow` Unified `300 px` Top-Left Card (`300x70` single-row collapse with 4-pulse 10s buy flash -> expands in place to `300x194` 3-pick card on `TAB` and docks below Quick Buy in Shop), direct hover/click zero-focus-steal row pinning, Per-Tier 1–4 geometric emblems, inside-card `BUY #1`/`SAVE #2` In-Shop Visual Highlighter, clickable Hero Picker, and zero-wake idle backoff (`LiveHudController`)
-  - `desktop_app.py` — OpenMic-style dark Win32 Studio control window (`488x434`), `Shell_NotifyIconW` system tray icon (`Armed`/`Paused`) + context menu, kernel-blocking `WaitForMultipleObjects` single-instance IPC (0 GUI timers when hidden in tray), `%LocalAppData%\DeadlockCoach\settings.json`, self-healing HKCU Startup registry key, and `--self-test`
+  - `desktop_app.py` — OpenMic-style zero-third-party-import 64-bit `ctypes` Win32 Studio control window (`540x496` logical DIPs with Per-Monitor V2 `GetDpiForWindow` + `WM_DPICHANGED` scaling), `Shell_NotifyIconW` system tray icon (`Armed`/`Paused`) + context menu, on-demand `--hud-worker` subprocess (loads only when Deadlock opens, unloads 100% on close for `1.87 MB` tray RAM), kernel-blocking `WaitForMultipleObjects` IPC, `%LocalAppData%\DeadlockCoach\settings.json`, self-healing HKCU Startup key, and `--self-test`/`--gui-smoke-test`/`--worker-smoke-test`
   - `cli.py` / `__main__.py` — `python -m deadlock` CLI (`app`, `live-hud`, `patch-check`, `analyze`, `trends`)
 - `desktop_main.py` — frozen PyInstaller `--windowed` GUI entrypoint (`DeadlockCoach.exe`)
 - `resources/deadlock_coach.ico` — multi-size Windows icon (`16..256 px`)
@@ -40,7 +40,7 @@ py -3 -m deadlock live-hud [--hero <name_or_id>] [--linger 0.0] [--hold-ms 40] [
 py -3 -m deadlock patch-check [--no-refresh] [--json]
 py -3 -m deadlock analyze <match_id|latest> [--account <id_url_or_name>] [--prepare-cfg] [--video PATH] [--clock-offset 0.0] [--no-demo]
 py -3 -m deadlock trends [--account <id_url_or_name>] [--limit 29]
-.\scripts\build-msi.ps1 -RebuildExe
+.\scripts\build-msi.ps1 -RebuildExe -InstallLocal
 ```
 
 ## Conventions & Gotchas
@@ -50,10 +50,10 @@ py -3 -m deadlock trends [--account <id_url_or_name>] [--limit 29]
 - **PyInstaller `--windowed` GUI**: `sys.stdout` / `sys.stderr` can be `None`; always guard output in `desktop_app.py`. Collect `winocr` + `winrt` binaries explicitly and verify `ocr_available: true` via `DeadlockCoach.exe --self-test`.
 - **DuckDB v0.7.1**: Lazy-imported inside `api_client._read_parquet_rows` so the frozen live desktop app excludes `duckdb`. No `httpfs` extension — always download demo Parquet URLs via `requests` to `.cache/demo_parquet/` before calling `duckdb` `read_parquet(?)`.
 - **DataFusion demo SQL**: Leave table names unquoted (`FROM CCitadelPlayerPawn`), double-quote mixed-case columns (`"m_iHealth"`), mask entity handles in Python (`handle & 0x3FFF`), decode 8-byte LE enum blobs via `decode_le_int()`, and never query empty SourceTV unicast tables.
+- **Always upgrade the local installation (`-InstallLocal`)**: Whenever building or updating the Deadlock Coach desktop app or `.msi` on Daniel's machine, always pass `-InstallLocal` (`.\scripts\build-msi.ps1 -RebuildExe -InstallLocal`) so `%LocalAppData%\Programs\DeadlockCoach` is upgraded automatically via `msiexec /i ... /qn` and any running tray/Studio instance restarts seamlessly without manual uninstall/reinstall.
 - **Visual QA**: Use ink-bounds optical centering (`draw.textbbox`) with `<= 2.0 px` centroid drift verified in tests.
 - **Git hygiene**: Never commit `.cache/`, `output/`, `build/`, `dist/`, `.venv*/`, `*.msi`, `*.exe`, `*.dll`, replay binaries, or secrets.
 
 ## Status
 
-For work that runs past one sitting, keep `NOW.md` current so another session or another AI (Claude, Codex, Antigravity) can pick up at any moment. Rewrite it rather than appending to it: when a piece of work finishes, before a long run, and when usage is running low. Keep it to about 20 lines: the goal, the branch, what's done, what's next and open questions. This is a public repository: keep NOW.md and DECISIONS.md in .notes/ (never in public git history). Skip it for tasks that finish in one sitting.
-
+For work that runs past one sitting, keep `NOW.md` current so another session or another AI (Claude, Codex, Antigravity) can pick up at any moment. Rewrite it rather than appending to it: when a piece of work finishes, before a long run, and when usage is running low. Keep it to about 20 lines: the goal, the branch, what's done, what's next and open questions. In private repos, commit it with the work it describes; in public repos, exclude it locally via `.git/info/exclude` so scratchpad notes stay out of public history. Skip it for tasks that finish in one sitting.

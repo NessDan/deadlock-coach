@@ -10,6 +10,7 @@
 #include <msiquery.h>
 #include <objidl.h>
 #include <shellapi.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -162,6 +163,39 @@ std::wstring product_code_for_version(const std::wstring& version) {
   }
   const std::string tag = "NessDan.DeadlockCoach.Product:" + wide_to_utf8(version);
   return make_deterministic_guid(tag, nullptr, 0);
+}
+
+std::wstring query_pe_file_version(const std::filesystem::path& path) {
+  const std::wstring ext = to_lower_copy(path.extension().wstring());
+  if (ext != L".exe" && ext != L".dll" && ext != L".pyd" && ext != L".ocx" && ext != L".sys") {
+    return {};
+  }
+  DWORD handle = 0;
+  const std::wstring path_w = path.wstring();
+  const DWORD sz = GetFileVersionInfoSizeW(path_w.c_str(), &handle);
+  if (sz == 0) {
+    return {};
+  }
+  std::vector<uint8_t> buf(sz);
+  if (!GetFileVersionInfoW(path_w.c_str(), 0, sz, buf.data())) {
+    return {};
+  }
+  LPVOID val_ptr = nullptr;
+  UINT val_len = 0;
+  if (!VerQueryValueW(buf.data(), L"\\", &val_ptr, &val_len) || val_ptr == nullptr ||
+      val_len < sizeof(VS_FIXEDFILEINFO)) {
+    return {};
+  }
+  const auto* fi = reinterpret_cast<const VS_FIXEDFILEINFO*>(val_ptr);
+  if (fi->dwSignature != 0xFEEF04BDu) {
+    return {};
+  }
+  wchar_t out[64]{};
+  std::swprintf(out, 64, L"%u.%u.%u.%u", static_cast<unsigned>(HIWORD(fi->dwFileVersionMS)),
+                static_cast<unsigned>(LOWORD(fi->dwFileVersionMS)),
+                static_cast<unsigned>(HIWORD(fi->dwFileVersionLS)),
+                static_cast<unsigned>(LOWORD(fi->dwFileVersionLS)));
+  return out;
 }
 
 bool exec_sql(MSIHANDLE db, const wchar_t* sql) {
@@ -335,7 +369,7 @@ bool set_summary_info(MSIHANDLE db, const std::wstring& package_code) {
       !set_str(kPidComments, L"100% local VAC-safe Deadlock Live Item Recommender & Overlay") ||
       !set_str(kPidTemplate, L"x64;1033") || !set_str(kPidRevNumber, package_code.c_str()) ||
       !set_ft(kPidCreateDtm) || !set_ft(kPidLastSaveDtm) || !set_i4(kPidPageCount, 500) ||
-      !set_i4(kPidWordCount, 2) || !set_str(kPidAppName, L"Deadlock Coach MSI Builder") ||
+      !set_i4(kPidWordCount, 10) || !set_str(kPidAppName, L"Deadlock Coach MSI Builder") ||
       !set_i4(kPidSecurity, 2)) {
     return false;
   }
@@ -347,7 +381,7 @@ bool set_summary_info(MSIHANDLE db, const std::wstring& package_code) {
 
 int wmain(int argc, wchar_t* argv[]) {
   std::filesystem::path out_msi;
-  std::wstring version = L"1.0.2";
+  std::wstring version = L"1.0.3";
   std::filesystem::path app_dir;
   std::filesystem::path exe_path;
   std::filesystem::path license_path;
@@ -537,19 +571,26 @@ int wmain(int argc, wchar_t* argv[]) {
         if (de.comp_id.empty()) {
           ++comp_num;
           de.comp_id = L"Comp_" + zero_pad(comp_num, 4);
+          // Per-version Component GUIDs are safe and required with RemoveExistingProducts
+          // sequenced after InstallInitialize (seq 1525), preventing InstallValidate from
+          // disallowing upgrade components whose keyfiles carry PE version resources.
           de.comp_guid = make_deterministic_guid(
-              "NessDan.DeadlockCoach.Comp:" + wide_to_utf8(de.rel_key), nullptr, 0);
+              "NessDan.DeadlockCoach.Comp:" + wide_to_utf8(version) + ":" +
+                  wide_to_utf8(de.rel_key),
+              nullptr, 0);
           de.key_path_file_id = file_id;
         }
         comp_id = de.comp_id;
       }
 
+      const auto abs_file_path = abs_app_dir / rf;
       FileEntry fe;
       fe.file_id = file_id;
       fe.comp_id = comp_id;
       fe.msi_filename = L"F" + zero_pad(seq, 5) + make_short_ext(fname) + L"|" + fname;
       fe.ddf_source = rf.wstring();  // relative path inside abs_app_dir (keeps .ddf lines short!)
-      fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(abs_app_dir / rf));
+      fe.version = query_pe_file_version(abs_file_path);
+      fe.file_size = static_cast<uint32_t>(std::filesystem::file_size(abs_file_path));
       fe.sequence = seq;
       files.push_back(std::move(fe));
     }
@@ -663,8 +704,6 @@ int wmain(int argc, wchar_t* argv[]) {
       insert_property(db.handle, L"ProductLanguage", L"1033") &&
       insert_property(db.handle, L"Manufacturer", L"NessDan") &&
       insert_property(db.handle, L"UpgradeCode", kUpgradeCode) &&
-      insert_property(db.handle, L"ALLUSERS", L"2") &&
-      insert_property(db.handle, L"MSIINSTALLPERUSER", L"1") &&
       insert_property(db.handle, L"LIMITUI", L"1") &&
       insert_property(db.handle, L"ARPNOMODIFY", L"1") &&
       insert_property(db.handle, L"ARPNOREPAIR", L"1") &&
@@ -682,16 +721,27 @@ int wmain(int argc, wchar_t* argv[]) {
     return 1;
   }
 
+  const std::wstring comp_main_guid =
+      (version == L"1.0.0")
+          ? std::wstring(kCompMainGuid)
+          : make_deterministic_guid("NessDan.DeadlockCoach.CompMain:" + wide_to_utf8(version),
+                                    nullptr, 0);
+  const std::wstring comp_shortcut_guid =
+      (version == L"1.0.0")
+          ? std::wstring(kCompShortcutGuid)
+          : make_deterministic_guid("NessDan.DeadlockCoach.CompShortcut:" + wide_to_utf8(version),
+                                    nullptr, 0);
+
   const std::wstring comp_main_sql =
       std::wstring(
           L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, "
           L"`Condition`, `KeyPath`) VALUES ('CompMain', '") +
-      kCompMainGuid + L"', 'INSTALLDIR', 256, '', 'DeadlockCoachExe')";
+      comp_main_guid + L"', 'INSTALLDIR', 256, '', 'DeadlockCoachExe')";
   const std::wstring comp_shortcut_sql =
       std::wstring(
           L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, "
           L"`Condition`, `KeyPath`) VALUES ('CompShortcut', '") +
-      kCompShortcutGuid + L"', 'ProgramMenuFolder', 260, '', 'RegInstallMarker')";
+      comp_shortcut_guid + L"', 'ProgramMenuFolder', 260, '', 'RegInstallMarker')";
 
   const std::wstring media_sql =
       L"INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, "
@@ -715,10 +765,13 @@ int wmain(int argc, wchar_t* argv[]) {
                L"('TARGETDIR', '', 'SourceDir')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
-               L"('ProgramFiles64Folder', 'TARGETDIR', '.')") &&
+               L"('LocalAppDataFolder', 'TARGETDIR', '.')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
-               L"('INSTALLDIR', 'ProgramFiles64Folder', 'DLCOACH|DeadlockCoach')") &&
+               L"('ProgramsFolderUser', 'LocalAppDataFolder', 'PROGRAMS|Programs')") &&
+      exec_sql(db.handle,
+               L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
+               L"('INSTALLDIR', 'ProgramsFolderUser', 'DLCOACH|DeadlockCoach')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
                L"('ProgramMenuFolder', 'TARGETDIR', '.')") &&

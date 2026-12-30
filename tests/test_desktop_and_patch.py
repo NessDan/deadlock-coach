@@ -359,6 +359,43 @@ class TestDesktopStudioAndController(unittest.TestCase):
                 self.assertEqual(hit_test_studio_control(layout, (x0 + x1) / 2.0, (y0 + y1) / 2.0), ctrl["id"])
             self.assertIsNone(hit_test_studio_control(layout, 2.0, 2.0))
 
+    def test_studio_window_high_dpi_scaling_and_optical_centering(self) -> None:
+        for scale in (1.0, 1.25, 1.5):
+            lay: dict = {}
+            img = render_studio_window_image(
+                DesktopSettings(paused=False, shop_guide=True, combat_pill=True),
+                {
+                    "active_hero_name": "Wraith",
+                    "in_deadlock_fg": True,
+                    "patch_label": "Patch 2026-09-29",
+                    "shop_item_count": 225,
+                    "playable_hero_count": 44,
+                    "ocr_available": True,
+                },
+                hovered_control="refresh_patch",
+                out_layout=lay,
+                dpi_scale=scale,
+            )
+            exp_w = int(round(STUDIO_SIZE[0] * scale))
+            exp_h = int(round(STUDIO_SIZE[1] * scale))
+            self.assertEqual(img.size, (exp_w, exp_h))
+            self.assertAlmostEqual(lay["dpi_scale"], scale, places=3)
+            self.assertEqual(len(lay["controls"]), 9)
+            for ctrl in lay["controls"]:
+                x0, y0, x1, y1 = ctrl["box"]
+                self.assertGreaterEqual(x0, 0)
+                self.assertGreaterEqual(y0, 0)
+                self.assertLessEqual(x1, exp_w)
+                self.assertLessEqual(y1, exp_h)
+                self.assertEqual(hit_test_studio_control(lay, (x0 + x1) / 2.0, (y0 + y1) / 2.0), ctrl["id"])
+            for pill in lay["pills"]:
+                bx0, by0, bx1, by1 = pill["box"]
+                ix0, iy0, ix1, iy1 = pill["ink_box"]
+                dx = abs(((ix0 + ix1) / 2.0) - ((bx0 + bx1) / 2.0))
+                dy = abs(((iy0 + iy1) / 2.0) - ((by0 + by1) / 2.0))
+                self.assertLessEqual(dx, 2.0, f"DPI {scale}x pill {pill['id']} X drift {dx:.2f}px > 2.0px")
+                self.assertLessEqual(dy, 2.0, f"DPI {scale}x pill {pill['id']} Y drift {dy:.2f}px > 2.0px")
+
     def test_live_hud_controller_thread_safe_state_and_commands(self) -> None:
         ctrl = LiveHudController(paused=False, shop_guide_enabled=True, combat_pill_enabled=True)
         self.assertFalse(ctrl.paused)
