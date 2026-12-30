@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deadlock-coaching"
+version = "0.1.0"
+description = "Deadlock match forensics, 64 Hz Source 2 demo telemetry, tactical contact sheets, and LLM coaching digest toolkit."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.28",
+    "duckdb>=0.7.1",
+    "Pillow>=9.5",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+overlay = [
+    "winocr>=0.0.12",
+]
+
+[project.scripts]
+deadlock-coach = "deadlock.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["deadlock*"]

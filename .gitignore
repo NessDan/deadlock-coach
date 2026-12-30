@@ -1,0 +1,40 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS clutter
+.DS_Store
+Thumbs.db
+
+# Python & Windows packaging builds
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.venv*/
+build/
+build*/
+dist/
+*.egg-info/
+*.exe
+*.msi
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# Local Deadlock caches, generated digests/PNGs, and replay media
+.cache/
+output/
+*.dem
+*.dem.bz2
+*.meta.bz2
+*.parquet
+*.mp4
+*.mkv
+
+.notes/
